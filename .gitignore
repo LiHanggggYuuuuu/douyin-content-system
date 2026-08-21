@@ -1,0 +1,33 @@
+# 抖音内容自动化生产系统 - 忽略规则
+# 敏感配置
+backend/.env
+
+# 本地数据（媒体文件/数据库）
+data/
+
+# 工具二进制
+tools/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Node
+node_modules/
+dist/
+frontend/node_modules/
+
+# 系统
+.DS_Store
+Thumbs.db
+
+# 日志
+backend/logs/
+
+# 工具/本地状态（WorkBuddy 项目数据，含工作日志）
+.workbuddy/
+
+# 备份数据（含全表业务数据 dump）
+backend/backups/
