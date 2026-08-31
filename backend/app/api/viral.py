@@ -126,18 +126,19 @@ def _download_via_tool(url: str, timeout_s: int = 180) -> tuple[str | None, str]
             continue
         status = st.get("status")
         if status in ("success", "failed"):
-            if status == "failed" or st.get("success", 0) == 0:
+            # success 且 (有下载成功 或 文件已存在被跳过) 都视为拿到文件（工具幂等去重）
+            if status == "failed" or (st.get("success", 0) == 0 and st.get("skipped", 0) == 0):
                 return None, f"下载失败: {(st.get('error') or '')[:150] or '成功率 0'}"
             break
         note = "任务执行中（若浏览器兜底已弹出窗口，请手动通过验证码）"
     else:
         return None, f"下载超时（{timeout_s}s）。{note}"
 
-    # 扫描下载目录找最新 mp4（3 分钟内、>10KB）
+    # 扫描下载目录找最新 mp4（10 分钟内、>10KB；工具可能跳过已存在文件）
     dldir = config.VIRAL_DL_DIR
     if not dldir.exists():
         return None, "下载目录不存在"
-    cutoff = time.time() - 180
+    cutoff = time.time() - 600
     cands = []
     for f in dldir.rglob("*"):
         if f.is_file() and f.suffix.lower() in (".mp4", ".mov", ".webm") \
@@ -151,12 +152,22 @@ def _download_via_tool(url: str, timeout_s: int = 180) -> tuple[str | None, str]
 
 @router.post("/import-url")
 def import_url(payload: UrlImport, db: Session = Depends(get_db)):
-    """粘贴抖音分享链接 → 浏览器解析视频源 → 下载（尽力而为，失败提示手动下载）。"""
+    """粘贴抖音分享链接 → 下载视频（工具优先，agent-browser 后备；尽力而为）。
+
+    实测结论（2026-08-31）：douyin-downloader（带 cookie + 浏览器兜底 + 幂等去重）
+    是主路径，成功率最高；agent-browser 拿到的 video src 多为需签名/cookie 的链接，
+    无 cookie curl 下载常失败且耗时更长，降为后备。
+    """
     url = payload.url.strip()
     if not url:
         raise HTTPException(400, "链接为空")
 
-    # 用 agent-browser（真实浏览器）打开链接，提取 video 元素 src
+    # ---------- 主路径：douyin-downloader 工具（带 cookie，最可靠） ----------
+    tool_path, tool_note = _download_via_tool(url)
+    if tool_path:
+        return _register_viral(url, tool_path, db, title=None)
+
+    # ---------- 后备：agent-browser 解析直链（无 cookie 弱路径） ----------
     node = config.NODE_BIN
     abjs = config.AGENT_BROWSER_JS
     env = _browser_env()  # 剔除无效代理，避免 ERR_NO_SUPPORTED_PROXIES
@@ -192,14 +203,10 @@ def import_url(payload: UrlImport, db: Session = Depends(get_db)):
         hint = ""
         if "验证码" in page_title or "验证" in page_title:
             hint = "（抖音弹出验证码/风控页，自动化浏览器无法通过）"
-        # fallback：agent-browser 拿不到 → 交给 douyin-downloader 工具
-        tool_path, tool_note = _download_via_tool(url)
-        if tool_path:
-            return _register_viral(url, tool_path, db, title=None)
-        raise HTTPException(422, f"未解析到视频地址{hint}；下载工具兜底也失败：{tool_note}。"
+        raise HTTPException(422, f"未解析到视频地址{hint}；下载工具也未成功：{tool_note}。"
                                   "请手动下载视频文件后用【本地导入】上传")
 
-    # 下载视频源
+    # 直链下载
     uid = uuid.uuid4().hex[:10]
     ext = Path(url).suffix or ".mp4"
     dest = config.VIRAL_DIR / f"{uid}{ext}"
@@ -213,12 +220,8 @@ def import_url(payload: UrlImport, db: Session = Depends(get_db)):
             raise RuntimeError("下载失败或文件过小")
     except Exception as e:
         dest.unlink(missing_ok=True)
-        # fallback：直链下载失败 → 交给 douyin-downloader 工具
-        tool_path, tool_note = _download_via_tool(url)
-        if tool_path:
-            return _register_viral(url, tool_path, db, title=None)
         raise HTTPException(502, f"视频下载失败（签名可能过期）: {str(e)[:120]}；"
-                                 f"下载工具兜底也失败：{tool_note}。请手动下载后用本地导入")
+                                 f"下载工具也未成功：{tool_note}。请手动下载后用本地导入")
 
     return _register_viral(url, dest, db, title=f"爆款{uid}")
 
