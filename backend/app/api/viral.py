@@ -80,6 +80,75 @@ def _browser_env() -> dict:
     return env
 
 
+def _download_via_tool(url: str, timeout_s: int = 180) -> tuple[str | None, str]:
+    """douyin-downloader fallback（jiji262/douyin-downloader REST 模式，端口 8001）。
+
+    用户主动粘贴链接 → 工具内部解析短链/调抖音接口/浏览器兜底拿无水印源 → 下载到
+    VIRAL_DL_DIR。返回 (文件路径, 说明)；失败返回 (None, 原因)。
+    """
+    import json as _json
+    import time
+    from urllib import request, error as url_error
+
+    base = config.DOUYIN_DL_URL
+    try:
+        # health 探活（快速失败）
+        with request.urlopen(f"{base}/api/v1/health", timeout=3) as r:
+            if r.status != 200:
+                return None, "下载工具服务异常（health 非 200）"
+    except Exception as e:
+        return None, f"下载工具服务未启动（{base}）: {str(e)[:80]}"
+
+    # 提交下载任务
+    try:
+        req = request.Request(f"{base}/api/v1/download",
+                              data=_json.dumps({"url": url}).encode(),
+                              headers={"Content-Type": "application/json"},
+                              method="POST")
+        with request.urlopen(req, timeout=15) as r:
+            job = _json.loads(r.read().decode())
+        job_id = job.get("job_id")
+        if not job_id:
+            return None, f"提交下载任务失败: {str(job)[:120]}"
+    except Exception as e:
+        return None, f"提交下载任务失败: {str(e)[:120]}"
+
+    # 轮询任务结果（等待下载完成；browser_fallback 可能弹窗需人工过验证码）
+    deadline = time.time() + timeout_s
+    note = ""
+    while time.time() < deadline:
+        time.sleep(2.5)
+        try:
+            with request.urlopen(f"{base}/api/v1/jobs/{job_id}", timeout=10) as r:
+                st = _json.loads(r.read().decode())
+        except Exception as e:
+            note = f"查询任务失败: {str(e)[:80]}"
+            continue
+        status = st.get("status")
+        if status in ("success", "failed"):
+            if status == "failed" or st.get("success", 0) == 0:
+                return None, f"下载失败: {(st.get('error') or '')[:150] or '成功率 0'}"
+            break
+        note = "任务执行中（若浏览器兜底已弹出窗口，请手动通过验证码）"
+    else:
+        return None, f"下载超时（{timeout_s}s）。{note}"
+
+    # 扫描下载目录找最新 mp4（3 分钟内、>10KB）
+    dldir = config.VIRAL_DL_DIR
+    if not dldir.exists():
+        return None, "下载目录不存在"
+    cutoff = time.time() - 180
+    cands = []
+    for f in dldir.rglob("*"):
+        if f.is_file() and f.suffix.lower() in (".mp4", ".mov", ".webm") \
+                and f.stat().st_mtime >= cutoff and f.stat().st_size > 10_000:
+            cands.append(f)
+    if not cands:
+        return None, "下载完成但未在目录找到新视频文件"
+    newest = max(cands, key=lambda f: f.stat().st_mtime)
+    return str(newest), "ok"
+
+
 @router.post("/import-url")
 def import_url(payload: UrlImport, db: Session = Depends(get_db)):
     """粘贴抖音分享链接 → 浏览器解析视频源 → 下载（尽力而为，失败提示手动下载）。"""
@@ -122,8 +191,12 @@ def import_url(payload: UrlImport, db: Session = Depends(get_db)):
     if not src:
         hint = ""
         if "验证码" in page_title or "验证" in page_title:
-            hint = "（抖音弹出验证码/风控页，自动化浏览器无法通过，属平台反爬机制）"
-        raise HTTPException(422, f"未解析到视频地址{hint}（签名可能已过期或需登录）。"
+            hint = "（抖音弹出验证码/风控页，自动化浏览器无法通过）"
+        # fallback：agent-browser 拿不到 → 交给 douyin-downloader 工具
+        tool_path, tool_note = _download_via_tool(url)
+        if tool_path:
+            return _register_viral(url, tool_path, db, title=None)
+        raise HTTPException(422, f"未解析到视频地址{hint}；下载工具兜底也失败：{tool_note}。"
                                   "请手动下载视频文件后用【本地导入】上传")
 
     # 下载视频源
@@ -140,20 +213,37 @@ def import_url(payload: UrlImport, db: Session = Depends(get_db)):
             raise RuntimeError("下载失败或文件过小")
     except Exception as e:
         dest.unlink(missing_ok=True)
-        raise HTTPException(502, f"视频下载失败（签名可能过期）: {str(e)[:120]}. "
-                                 "请手动下载后用本地导入")
+        # fallback：直链下载失败 → 交给 douyin-downloader 工具
+        tool_path, tool_note = _download_via_tool(url)
+        if tool_path:
+            return _register_viral(url, tool_path, db, title=None)
+        raise HTTPException(502, f"视频下载失败（签名可能过期）: {str(e)[:120]}；"
+                                 f"下载工具兜底也失败：{tool_note}。请手动下载后用本地导入")
 
+    return _register_viral(url, dest, db, title=f"爆款{uid}")
+
+
+def _register_viral(source_url: str, file_path, db, title: str | None) -> dict:
+    """把下载好的视频登记为 ViralVideo（移动到正式爆款目录 + 元数据探测）。"""
     try:
-        meta = probe.probe_metadata(dest)
+        meta = probe.probe_metadata(file_path)
     except Exception as e:
-        dest.unlink(missing_ok=True)
         raise HTTPException(502, f"下载文件非有效视频（ffprobe 解析失败）: {str(e)[:120]}")
+    if Path(file_path).parent != config.VIRAL_DIR:
+        # 下载工具产物在 viral_dl/ 子目录 → 移到 viral/ 统一管理
+        uid = uuid.uuid4().hex[:10]
+        ext = Path(file_path).suffix or ".mp4"
+        dest = config.VIRAL_DIR / f"{uid}{ext}"
+        shutil.move(str(file_path), str(dest))
+        file_path = dest
     v = ViralVideo(
-        source_url=url, local_path=str(dest),
-        title=f"爆款{uid}", duration=meta["duration"], parse_status="待拆解",
+        source_url=source_url, local_path=str(file_path),
+        title=title or f"爆款{Path(file_path).stem[:20]}",
+        duration=meta["duration"], parse_status="待拆解",
     )
     db.add(v)
     db.commit()
+    db.refresh(v)
     return {"ok": True, "data": _to_dict(v)}
 
 

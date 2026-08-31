@@ -65,5 +65,11 @@ AGENT_BROWSER_JS = os.getenv(
     "agent-browser/bin/agent-browser.js",
 )
 
+# 抖音下载工具（jiji262/douyin-downloader，REST 模式）——链接导入 fallback
+# 独立服务跑在 8001；下载目录与 tools/douyin-downloader/config.yml 的 path 保持一致
+DOUYIN_DL_URL = os.getenv("DOUYIN_DL_URL", "http://127.0.0.1:8001")
+VIRAL_DL_DIR = DATA_DIR / "viral_dl"
+VIRAL_DL_DIR.mkdir(parents=True, exist_ok=True)
+
 # 上传限制
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "2048"))
