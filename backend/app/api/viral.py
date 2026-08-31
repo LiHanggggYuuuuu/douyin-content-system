@@ -128,7 +128,11 @@ def _download_via_tool(url: str, timeout_s: int = 180) -> tuple[str | None, str]
         if status in ("success", "failed"):
             # success 且 (有下载成功 或 文件已存在被跳过) 都视为拿到文件（工具幂等去重）
             if status == "failed" or (st.get("success", 0) == 0 and st.get("skipped", 0) == 0):
-                return None, f"下载失败: {(st.get('error') or '')[:150] or '成功率 0'}"
+                err = (st.get("error") or "")[:150]
+                # 友好化常见错误（短链指向主页/合集/直播/图集等非单作品类型）
+                if "Unsupported URL" in err:
+                    err = "短链不支持：这条链接可能不是单条作品（v.douyin.com 短链需指向具体某条视频，工具暂不支持个人主页/合集/直播/纯分享文本）"
+                return None, f"下载失败: {err or '成功率 0'}"
             break
         note = "任务执行中（若浏览器兜底已弹出窗口，请手动通过验证码）"
     else:
@@ -157,10 +161,19 @@ def import_url(payload: UrlImport, db: Session = Depends(get_db)):
     实测结论（2026-08-31）：douyin-downloader（带 cookie + 浏览器兜底 + 幂等去重）
     是主路径，成功率最高；agent-browser 拿到的 video src 多为需签名/cookie 的链接，
     无 cookie curl 下载常失败且耗时更长，降为后备。
+
+    容错：用户常粘贴"标题文案 #话题 https://v.douyin.com/... 复制此链接..."这种
+    整段抖音分享文本，自动从中提取纯 URL 再传给工具。
     """
-    url = payload.url.strip()
-    if not url:
+    import re
+    raw = payload.url.strip()
+    if not raw:
         raise HTTPException(400, "链接为空")
+    # 从粘贴内容中抽取第一个抖音/iesdouyin 链接
+    m = re.search(r'https?://(?:v\.douyin\.com/[A-Za-z0-9]+|www\.(?:ies)?douyin\.com/[^\s]+)', raw)
+    url = m.group(0) if m else raw
+    if not url.startswith("http"):
+        raise HTTPException(400, "粘贴内容中未找到抖音链接，请只粘贴链接本身或完整分享文本")
 
     # ---------- 主路径：douyin-downloader 工具（带 cookie，最可靠） ----------
     tool_path, tool_note = _download_via_tool(url)
