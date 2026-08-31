@@ -152,6 +152,7 @@ def _detect_lead_start(file_path: str, has_audio: bool, duration: float) -> floa
             [config.FFMPEG_BIN, "-i", file_path, "-vf", "blackdetect=d=0.1:pic_th=0.98",
              "-an", "-f", "null", "-"],
             capture_output=True, text=True, timeout=30,
+            encoding="utf-8", errors="ignore",
         )
         m = re.search(r"black_start:\s*0\D*?black_end:\s*([\d.]+)", r.stderr)
         if m:
@@ -165,6 +166,7 @@ def _detect_lead_start(file_path: str, has_audio: bool, duration: float) -> floa
                 [config.FFMPEG_BIN, "-i", file_path, "-af",
                  "silencedetect=noise=-40dB:d=0.3", "-f", "null", "-"],
                 capture_output=True, text=True, timeout=30,
+                encoding="utf-8", errors="ignore",
             )
             m = re.search(r"silence_start:\s*0\D*?silence_end:\s*([\d.]+)", r.stderr)
             if m:
@@ -258,10 +260,11 @@ def compose(template: Template, ready_assets: list[Asset], db=None,
                     "-shortest",
                     str(norm),
                 ]
-                r = subprocess.run(cmd, capture_output=True, timeout=600)
+                r = subprocess.run(cmd, capture_output=True, timeout=600,
+                                   encoding="utf-8", errors="ignore")
                 if r.returncode != 0:
-                    logger.error("转码失败 seg%d | %s", i, r.stderr.decode('utf-8', 'ignore')[-200:])
-                    raise RuntimeError(f"转码失败 seg{i}: {r.stderr.decode('utf-8', 'ignore')[-200:]}")
+                    logger.error("转码失败 seg%d | %s", i, r.stderr[-200:] if r.stderr else "")
+                    raise RuntimeError(f"转码失败 seg{i}: {r.stderr[-200:] if r.stderr else ''}")
                 f.write(f"file '{norm.as_posix()}'\n")
 
         # 2) 拼接（硬切）
@@ -269,9 +272,9 @@ def compose(template: Template, ready_assets: list[Asset], db=None,
         r = subprocess.run([
             config.FFMPEG_BIN, "-y", "-f", "concat", "-safe", "0",
             "-i", str(concat_list), "-c", "copy", str(joined),
-        ], capture_output=True, timeout=600)
+        ], capture_output=True, timeout=600, encoding="utf-8", errors="ignore")
         if r.returncode != 0:
-            raise RuntimeError(f"拼接失败: {r.stderr.decode('utf-8', 'ignore')[-200:]}")
+            raise RuntimeError(f"拼接失败: {(r.stderr or '')[-200:]}")
 
         # 3) 全段字幕烧录：逐段转写，每段字幕时间戳累加该段在时间轴的起始偏移
         all_subs: list[dict] = []
@@ -295,14 +298,14 @@ def compose(template: Template, ready_assets: list[Asset], db=None,
                 config.FFMPEG_BIN, "-y", "-i", str(joined),
                 "-vf", f"ass={ass_path}", "-c:v", "libx264", "-preset", "veryfast",
                 "-crf", "23", "-c:a", "aac", str(final_path),
-            ], capture_output=True, timeout=600)
+            ], capture_output=True, timeout=600, encoding="utf-8", errors="ignore")
         else:
             r = subprocess.run([
                 config.FFMPEG_BIN, "-y", "-i", str(joined),
                 "-c", "copy", str(final_path),
-            ], capture_output=True, timeout=600)
+            ], capture_output=True, timeout=600, encoding="utf-8", errors="ignore")
         if r.returncode != 0:
-            raise RuntimeError(f"输出失败: {r.stderr.decode('utf-8', 'ignore')[-200:]}")
+            raise RuntimeError(f"输出失败: {(r.stderr or '')[-200:]}")
 
         # 4) BGM 混音（模板 form.bgm 匹配 BGM 库；BGM 音量 -20dB 不压人声）
         bgm_mood = ((template.params or {}).get("form") or {}).get("bgm", "")

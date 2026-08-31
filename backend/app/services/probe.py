@@ -22,7 +22,10 @@ def probe_metadata(path: str | Path) -> dict:
     path = str(path)
     cmd = [_FFPROBE, "-v", "quiet", "-print_format", "json",
            "-show_format", "-show_streams", path]
-    out = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    # encoding='utf-8'+errors='ignore'：路径含中文时 ffmpeg 回显路径到 stderr，
+    # 系统 GBK 解码会 UnicodeDecodeError（2026-08-31 拆解失败根因）
+    out = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                         encoding="utf-8", errors="ignore")
     if out.returncode != 0:
         raise RuntimeError(f"FFprobe 失败: {out.stderr.strip()[:300]}")
     data = json.loads(out.stdout or "{}")
@@ -59,7 +62,8 @@ def audio_signal(path: str | Path, probe_seconds: int = 15) -> dict:
     cmd = [_FFMPEG, "-i", path, "-t", str(probe_seconds), "-af", "volumedetect",
            "-f", "null", "-"]
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                             encoding="utf-8", errors="ignore")
     except subprocess.TimeoutExpired:
         return {"mean_volume_db": None, "max_volume_db": None, "ok": False}
     m = re.search(r"mean_volume:\s*([-\d.]+) dB", out.stderr)
@@ -77,7 +81,8 @@ def freeze_signal(path: str | Path, probe_seconds: int = 15) -> dict:
     cmd = [_FFMPEG, "-i", path, "-t", str(probe_seconds),
            "-vf", "freezedetect=n=-50dB:d=1", "-an", "-f", "null", "-"]
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                             encoding="utf-8", errors="ignore")
     except subprocess.TimeoutExpired:
         return {"freeze_count": 0, "ok": False}
     return {"freeze_count": out.stderr.count("lavfi.freezedetect.freeze_start"), "ok": True}
@@ -89,7 +94,8 @@ def extract_frame(path: str | Path, out_path: str | Path, time_sec: float = 0.0)
     cmd = [_FFMPEG, "-y", "-ss", str(max(time_sec, 0)), "-i", path,
            "-frames:v", "1", "-q:v", "2", out_path]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                           encoding="utf-8", errors="ignore")
         return r.returncode == 0 and Path(out_path).exists()
     except subprocess.TimeoutExpired:
         return False

@@ -10,7 +10,8 @@ def extract_audio(video_path: str, out_wav: str | Path) -> str:
     out_wav = Path(out_wav)
     cmd = [config.FFMPEG_BIN, "-y", "-i", video_path, "-ac", "1", "-ar", "16000",
            "-vn", str(out_wav)]
-    subprocess.run(cmd, capture_output=True, timeout=120)
+    subprocess.run(cmd, capture_output=True, timeout=120,
+                   encoding="utf-8", errors="ignore")
     return str(out_wav)
 
 

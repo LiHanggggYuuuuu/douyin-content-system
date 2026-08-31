@@ -49,5 +49,6 @@ def mix_bgm(video_path: str, bgm_path: str, out_path: str,
         "-c:v", "copy", "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
         "-shortest", out_path,
     ]
-    r = subprocess.run(cmd, capture_output=True, timeout=600)
+    r = subprocess.run(cmd, capture_output=True, timeout=600,
+                       encoding="utf-8", errors="ignore")
     return r.returncode == 0
