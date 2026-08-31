@@ -66,6 +66,20 @@ class UrlImport(BaseModel):
     url: str
 
 
+def _browser_env() -> dict:
+    """agent-browser / curl 子进程环境：剔除代理变量。
+
+    根因修复（2026-08-31）：WorkBuddy 会话会把系统代理（如 http://127.0.0.1:7897）
+    注入 HTTP_PROXY/HTTPS_PROXY 环境变量；若代理软件未运行，Chromium 走该代理
+    直接报 ERR_NO_SUPPORTED_PROXIES 导致抖音页面加载失败。这里显式剔除并强制直连。
+    """
+    import os
+    env = {k: v for k, v in os.environ.items()
+           if k.upper() not in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")}
+    env["NO_PROXY"] = "*"
+    return env
+
+
 @router.post("/import-url")
 def import_url(payload: UrlImport, db: Session = Depends(get_db)):
     """粘贴抖音分享链接 → 浏览器解析视频源 → 下载（尽力而为，失败提示手动下载）。"""
@@ -76,25 +90,40 @@ def import_url(payload: UrlImport, db: Session = Depends(get_db)):
     # 用 agent-browser（真实浏览器）打开链接，提取 video 元素 src
     node = config.NODE_BIN
     abjs = config.AGENT_BROWSER_JS
+    env = _browser_env()  # 剔除无效代理，避免 ERR_NO_SUPPORTED_PROXIES
+    page_title = ""
     try:
         cmds = [
             [node, abjs, "open", url],
             [node, abjs, "wait", "3500"],
             [node, abjs, "eval",
              "(() => { const v=document.querySelector('video'); "
-             "return v && v.src && v.src.startsWith('http') ? v.src : ''; })()"],
-            [node, abjs, "close"],
+             "return JSON.stringify({src: (v && v.src && v.src.startsWith('http')) ? v.src : '', "
+             "title: document.title}); })()"],
         ]
         src = ""
         for c in cmds:
-            r = subprocess.run(c, capture_output=True, text=True, timeout=90)
+            r = subprocess.run(c, capture_output=True, text=True, timeout=120, env=env)
             if c[2] == "eval":
-                src = (r.stdout or "").strip().strip('"')
+                # eval 输出为 JSON 字符串（外层引号剥掉后再解析）
+                import json as _json
+                try:
+                    raw = (r.stdout or "").strip().strip('"')
+                    d = _json.loads(raw)
+                    src = d.get("src") or ""
+                    page_title = d.get("title") or ""
+                except Exception:
+                    src = (r.stdout or "").strip().strip('"')
+        # 关闭浏览器
+        subprocess.run([node, abjs, "close"], capture_output=True, timeout=30, env=env)
     except Exception as e:
         raise HTTPException(502, f"浏览器解析失败: {str(e)[:150]}")
 
     if not src:
-        raise HTTPException(422, "未解析到视频地址（抖音签名可能已过期或需登录）。"
+        hint = ""
+        if "验证码" in page_title or "验证" in page_title:
+            hint = "（抖音弹出验证码/风控页，自动化浏览器无法通过，属平台反爬机制）"
+        raise HTTPException(422, f"未解析到视频地址{hint}（签名可能已过期或需登录）。"
                                   "请手动下载视频文件后用【本地导入】上传")
 
     # 下载视频源
@@ -105,7 +134,7 @@ def import_url(payload: UrlImport, db: Session = Depends(get_db)):
         r = subprocess.run(
             ["curl", "-L", "-o", str(dest), "--max-time", "60", "-A",
              "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", src],
-            capture_output=True, timeout=90,
+            capture_output=True, timeout=90, env=env,
         )
         if r.returncode != 0 or not dest.exists() or dest.stat().st_size < 10_000:
             raise RuntimeError("下载失败或文件过小")
