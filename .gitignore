@@ -1,6 +1,16 @@
 # 抖音内容自动化生产系统 - 忽略规则
-# 敏感配置
+# 敏感配置（V4：uifid/Cookie 类凭证不得入库）
+# 只写 `backend/.env` 是不够的 —— 任何位置新建的 .env 都必须被挡住，
+# 因此这里用不带斜杠的模式，在任意层级生效。
 backend/.env
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+*.cookies.json
+**/cookies.json
 
 # 本地数据（媒体文件/数据库）
 data/
