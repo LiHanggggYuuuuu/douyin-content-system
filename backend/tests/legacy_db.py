@@ -1,0 +1,181 @@
+"""遗留库夹具构造器（供迁移测试使用）。
+
+生产库 ``data/dcc.db`` 实测状态（2026-09-16，见 P0 报告）：
+
+- 9 张业务表：analyses / assets / decision_params / knowledges / metrics /
+  tags / templates / video_outs / viral_videos
+- **缺** tasks、folders（以及 P1 新增的作业表）
+- **无** ``alembic_version``（从未被 Alembic 管辖）
+- ``video_outs`` 缺 6 列：publish_platform / publish_link / publish_title /
+  segments / subtitles / copywriting
+- ``viral_videos`` 缺 local_path
+
+为避免夹具与模型定义漂移，这里不手写 DDL，而是"先按当前模型建全量，
+再删除 P1 新增部分"，从而得到与生产库同形的遗留 schema。
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from sqlalchemy import create_engine, text
+
+from app.database import Base
+import app.models  # noqa: F401  注册全部模型
+
+# 遗留库之后新增的表（按依赖倒序删除：子表在前）
+NON_LEGACY_TABLES = (
+    "tasks",
+    "folders",
+    "jobs",
+    "job_stages",
+    "job_artifacts",
+    "schema_migrations_log",
+    # P2 只读选品桥
+    "selection_sync_state",
+    "source_product_links",
+    "selection_items",
+    "selection_snapshots",
+    "selection_sync_runs",
+    # P2.2 商品与事实
+    "research_tasks",
+    "production_gate_checks",
+    "product_fact_versions",
+    "product_variants",
+    "content_products",
+    # P3 候选发现
+    "discovery_channels",
+    "discovery_capability_health",
+    "discovery_rounds",
+    "discovery_candidates",
+    "discovery_occurrences",
+    "discovery_feedback",
+    "discovery_preference_proposals",
+    # P4 多模态拆解（reference_videos 是输入侧，同样不在遗留库里）
+    "reference_videos",
+    "evidence_items",
+    "breakdown_versions",
+    "template_families",
+    "template_versions",
+    "template_transitions",
+)
+
+# 兼容旧名（P1 时期的调用点）
+P1_NEW_TABLES = NON_LEGACY_TABLES
+
+# 遗留库中不存在的列
+LEGACY_MISSING_COLUMNS = {
+    "video_outs": (
+        "publish_platform",
+        "publish_link",
+        "publish_title",
+        "segments",
+        "subtitles",
+        "copywriting",
+        "binding_state",
+    ),
+    "viral_videos": ("local_path",),
+}
+
+LEGACY_TABLES = (
+    "analyses", "assets", "decision_params", "knowledges", "metrics",
+    "tags", "templates", "video_outs", "viral_videos",
+)
+
+
+def build_legacy_db(db_path: Path, *, with_rows: bool = True) -> None:
+    """在 ``db_path`` 建立遗留 schema（与生产库同形）。"""
+    from sqlalchemy import inspect
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    engine = create_engine(f"sqlite:///{db_path.as_posix()}")
+    Base.metadata.create_all(engine)
+
+    # 自校验：新增 revision 若带来新表而忘记加入 NON_LEGACY_TABLES，
+    # 这里要**大声失败**，而不是安静地造出一个形状错误的"遗留库"。
+    created = set(inspect(engine).get_table_names())
+    uncovered = created - set(LEGACY_TABLES) - set(NON_LEGACY_TABLES)
+    assert not uncovered, (
+        f"以下表既不在 LEGACY_TABLES 也不在 NON_LEGACY_TABLES：{sorted(uncovered)}；"
+        "请更新夹具，否则遗留库形状与生产不符"
+    )
+
+    with engine.begin() as conn:
+        for t in NON_LEGACY_TABLES:
+            conn.exec_driver_sql(f'DROP TABLE IF EXISTS "{t}"')
+        # 索引必须先于列删除，否则 SQLite 拒绝 DROP COLUMN
+        for idx in ("ix_video_outs_binding_state",):
+            conn.exec_driver_sql(f'DROP INDEX IF EXISTS "{idx}"')
+        for table, cols in LEGACY_MISSING_COLUMNS.items():
+            for col in cols:
+                conn.exec_driver_sql(f'ALTER TABLE "{table}" DROP COLUMN "{col}"')
+
+        if with_rows:
+            # 一条旧素材、一条旧成片：旧成片无商品绑定，迁移后必须标 legacy_unbound
+            conn.execute(
+                text(
+                    "INSERT INTO assets (id, filename, file_path, duration, width, height,"
+                    " fps, bitrate_kbps, file_size, aspect_ratio, has_audio, status, tags,"
+                    " starred, upload_time, updated_at)"
+                    " VALUES (:id, :fn, :fp, 12.0, 1080, 1920, 30.0, 3000, 12345,"
+                    " '9:16', 1, 'ready', :tags, 0, '2026-08-01 10:00:00', '2026-08-01 10:00:00')"
+                ),
+                {"id": 1, "fn": "legacy.mp4", "fp": "D:/legacy/legacy.mp4",
+                 "tags": json.dumps({"A": ["展示"]}, ensure_ascii=False)},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO video_outs (id, template_id, asset_ids, file_path, status,"
+                    " created_at)"
+                    " VALUES (1, NULL, :ids, 'D:/legacy/out1.mp4', '已发布', '2026-08-02 09:00:00')"
+                ),
+                {"ids": json.dumps([1])},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO video_outs (id, template_id, asset_ids, file_path, status,"
+                    " created_at)"
+                    " VALUES (2, NULL, :ids, 'D:/legacy/out2.mp4', '待微调', '2026-08-03 09:00:00')"
+                ),
+                {"ids": json.dumps([1])},
+            )
+    engine.dispose()
+
+
+def table_names(db_path: Path) -> set[str]:
+    return set(_connect(db_path))
+
+
+def column_names(db_path: Path, table: str) -> set[str]:
+    return set(_connect(db_path, table))
+
+
+def row_count(db_path: Path, table: str) -> int:
+    engine = create_engine(f"sqlite:///{db_path.as_posix()}")
+    try:
+        with engine.connect() as conn:
+            return conn.execute(text(f'SELECT COUNT(*) FROM "{table}"')).scalar_one()
+    finally:
+        engine.dispose()
+
+
+def query_rows(db_path: Path, sql: str, **params) -> list[tuple]:
+    engine = create_engine(f"sqlite:///{db_path.as_posix()}")
+    try:
+        with engine.connect() as conn:
+            return list(conn.execute(text(sql), params).all())
+    finally:
+        engine.dispose()
+
+
+def _connect(db_path: Path, table: str | None = None) -> set[str]:
+    from sqlalchemy import inspect
+
+    engine = create_engine(f"sqlite:///{db_path.as_posix()}")
+    try:
+        insp = inspect(engine)
+        if table is None:
+            return set(insp.get_table_names())
+        return {c["name"] for c in insp.get_columns(table)}
+    finally:
+        engine.dispose()

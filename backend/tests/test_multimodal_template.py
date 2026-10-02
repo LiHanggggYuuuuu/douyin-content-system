@@ -1,0 +1,319 @@
+"""P4 批次 3 单测：模板分组、分母算术与门槛（T17 全句）。
+
+T17 原文（`04-验收用例与追踪矩阵.md`）:
+
+> **准备：** 10 条独立视频、作者分布 4/3/3。特征甲 10 条可观察、7 条支持；
+> 乙 5 条可观察、5 条支持；丙 10 条可观察、6 条支持。
+>
+> **预期：** 甲可列强特征（70% 支持、100% 覆盖）；乙虽支持率 100%，覆盖仅 50%，
+> 不能列强特征；丙为弱特征。改为 9 条、2 作者或 5/3/2 分布时只能观察/试用。
+> 改模板产生新版本，旧 EditPlan 仍能解析原版本。
+
+T17 的"准备"给的是**数字**，所以这里直接按这些数字造矩阵 —— 这就是规格输入，
+不是"编数据"。真实素材侧的分母算术由 `p4/scripts/p4_4_template_denominator.py` 跑。
+"""
+from __future__ import annotations
+
+import pytest
+
+from app.services.multimodal import contracts as C, template as T
+
+# ==================================================================== 规格矩阵工具
+
+SPEC_ABC = tuple(
+    T.FeatureSpec(name, name, ("VISUAL",), lambda s: (False, False))
+    for name in ("甲", "乙", "丙")
+)
+
+
+def matrix_from_counts(counts: dict[str, tuple[int, int, int]], *, total: int = 10
+                       ) -> dict[str, dict[str, tuple[bool, bool]]]:
+    """`{特征: (总数, 可观察, 支持)}` → 逐样本矩阵（前 N 条可观察、前 M 条支持）。"""
+    out: dict[str, dict[str, tuple[bool, bool]]] = {}
+    for i in range(total):
+        row: dict[str, tuple[bool, bool]] = {}
+        for feat, (tot, obs, sup) in counts.items():
+            o = i < obs
+            row[feat] = (o, o and i < sup)
+        out[f"v{i + 1:02d}"] = row
+    return out
+
+
+T17_COUNTS = {"甲": (10, 10, 7), "乙": (10, 5, 5), "丙": (10, 10, 6)}
+
+
+def _levels(counts=T17_COUNTS, total=10):
+    stats = T.aggregate(matrix_from_counts(counts, total=total), SPEC_ABC)
+    return {s.feature: s for s in stats}
+
+
+# ==================================================================== T17 主体
+
+def test_t17_jia_is_strong():
+    """甲：10 条可观察 / 7 条支持 ⇒ 70% 支持、100% 覆盖 ⇒ **强特征**。"""
+    st = _levels()["甲"]
+    assert (st.total, st.observable, st.support) == (10, 10, 7)
+    assert st.support_rate == pytest.approx(0.70)
+    assert st.coverage == pytest.approx(1.00)
+    assert st.level == C.FEATURE_STRONG
+
+
+def test_t17_yi_cannot_be_strong_despite_perfect_support_rate():
+    """乙：支持率 100% 但覆盖仅 50% ⇒ **不能列强特征**（T17 最容易写错的一条）。"""
+    st = _levels()["乙"]
+    assert st.support_rate == pytest.approx(1.00)
+    assert st.coverage == pytest.approx(0.50)
+    assert st.level == C.FEATURE_WEAK
+
+
+def test_t17_bing_is_weak():
+    st = _levels()["丙"]
+    assert st.support_rate == pytest.approx(0.60)
+    assert st.level == C.FEATURE_WEAK
+
+
+def test_t17_gate_passes_with_10_videos_3_authors_4_3_3():
+    g = C.template_gate(unique_videos=10, authors=3, max_author_share=4 / 10)
+    assert g.status == "CANDIDATE" and g.passed
+
+
+def test_t17_nine_videos_only_observation():
+    g = C.template_gate(unique_videos=9, authors=3, max_author_share=3 / 9)
+    assert g.status == "OBSERVATION"
+    assert any("独立视频 9 < 10" in r for r in g.reasons)
+
+
+def test_t17_two_authors_only_observation():
+    g = C.template_gate(unique_videos=10, authors=2, max_author_share=5 / 10)
+    assert g.status == "OBSERVATION"
+    assert any("作者 2 < 3" in r for r in g.reasons)
+
+
+def test_t17_5_3_2_distribution_only_observation():
+    """5/3/2 ⇒ 单作者占比 50% > 40% ⇒ 只能观察/试用。"""
+    g = C.template_gate(unique_videos=10, authors=3, max_author_share=5 / 10)
+    assert g.status == "OBSERVATION"
+    assert any("单作者占比" in r for r in g.reasons)
+
+
+def test_exactly_40_percent_author_share_passes():
+    """4/10 恰好 40% ⇒ **应当通过**（浮点比较要留容差，否则"刚好达标"被判超标）。"""
+    g = C.template_gate(unique_videos=10, authors=3, max_author_share=0.4)
+    assert g.status == "CANDIDATE"
+
+
+def test_observable_zero_is_insufficient_not_weak():
+    """可观察 0 条 ⇒ **不作判断**，不是"弱"。"""
+    st = T.aggregate(matrix_from_counts({"甲": (10, 0, 0)}), SPEC_ABC)[0]
+    assert st.level == C.FEATURE_INSUFFICIENT
+
+
+# ==================================================================== 样本与分组
+
+def _ev(eid, kind, text, start=0, end=1000):
+    return C.Evidence(kind=kind, start_ms=start, end_ms=end, artifact_id="art.mp4",
+                      text=text, producer_version="test", evidence_id=eid)
+
+
+def _sample(sid: str, author: str, *, onscreen="同款链接在评论区",
+            visual="银色金属项链特写", role="HOOK", spoken="链身是 925 纯银",
+            with_evidence=True, is_synthetic=False) -> T.TemplateSample:
+    vis = _ev(f"{sid}-vis", "VISUAL", visual)
+    txt = _ev(f"{sid}-txt", "ONSCREEN_TEXT", onscreen)
+    spk = _ev(f"{sid}-spk", "SPOKEN", spoken)
+    ids = (vis.evidence_id, txt.evidence_id, spk.evidence_id) if with_evidence else ()
+    seg = C.Segment(segment_id="seg-01", start_ms=0, end_ms=1000, spoken_text=spoken,
+                    onscreen_text=onscreen, visual_description=visual, role=role,
+                    evidence_ids=ids)
+    return T.TemplateSample(sample_id=sid, author_id=author, breakdown_id=f"bd-{sid}",
+                            segments=(seg,), evidence=(vis, txt, spk),
+                            is_synthetic=is_synthetic)
+
+
+def test_hypothesis_segment_does_not_count_as_feature_support():
+    """契约 §6：**空证据只能作 hypothesis，不计共性**。
+
+    首段有"钩子话术"但没有任何证据 ⇒ 不能算作"有开场钩子"。
+    """
+    s = _sample("v1", "a", with_evidence=False)
+    row = T.evaluate_sample(s)
+    assert row["opening_hook"] == (False, False)
+
+
+def test_watermark_is_not_counted_as_author_onscreen_text():
+    """水印（"视频由AI生成"）不是创作者用的屏上文字 —— 否则该特征 4/4 恒真、零区分度。"""
+    assert C.author_onscreen_texts("项链细节展示 / 视频由AI生成") == ("项链细节展示",)
+    assert C.author_onscreen_texts("视频由AI生成") == ()
+    assert C.author_onscreen_texts("") == ()
+
+
+def test_feature_author_onscreen_text_only_true_for_real_text():
+    only_wm = _sample("w1", "a", onscreen="视频由AI生成")
+    real = _sample("w2", "a", onscreen="便宜又百搭 闭眼入 / 视频由AI生成")
+    assert T.evaluate_sample(only_wm)["author_onscreen_text"] == (True, False)
+    assert T.evaluate_sample(real)["author_onscreen_text"] == (True, True)
+
+
+def test_occlusion_like_unobservable_feature_is_not_counted_as_unsupported():
+    """看不见（没有任何画面证据）⇒ **不可观察**，不是"不支持"。
+
+    这条要是写反，遮挡样本一多，模板就会自动长出"这些片子都不爱拍细节"的假结论。
+    """
+    s = _sample("v1", "a", visual="x", with_evidence=False)
+    assert T.evaluate_sample(s)["detail_shot"] == (False, False)
+
+
+def test_grouping_is_by_content_key_not_by_name():
+    """先按内容结构分组：同组同一族，不同组分开聚合。"""
+    a = _sample("a1", "u1")
+    b = _sample("b1", "u2")
+    groups = T.group_samples(
+        [a, b],
+        {"a1": {"category": "配饰", "mechanism": "佩戴体验", "presentation": "口播+特写"},
+         "b1": {"category": "配饰", "mechanism": "开箱", "presentation": "口播+特写"}})
+    assert len(groups) == 2
+    assert ("配饰", "佩戴体验", "口播+特写") in groups
+
+
+# ==================================================================== 门槛与草案
+
+def _ten_samples(authors=("a", "a", "a", "a", "b", "b", "b", "c", "c", "c")):
+    return [_sample(f"v{i + 1:02d}", authors[i]) for i in range(10)]
+
+
+def test_draft_with_real_material_shape_is_observation():
+    """4 条样本 / 2 作者 / 单作者 75% ⇒ **三条门槛全不过 ⇒ 只能观察**。"""
+    samples = [_sample("A1", "authorA")] + [
+        _sample(f"SYN-{i}", "SYN-boundary") for i in range(3)]
+    draft = T.build_draft(
+        group=T.group_key(category="配饰", mechanism="佩戴体验", presentation="口播+特写"),
+        samples=samples)
+    assert draft.status == "OBSERVATION"
+    assert draft.unique_videos == 4
+    assert draft.diversity["authors"] == 2
+    assert draft.diversity["max_author_share"] == pytest.approx(0.75)
+    assert len(draft.gate.reasons) == 3
+    assert not draft.body["required"], "门槛不过时不得产出 required 强特征"
+
+
+def test_duplicate_sample_id_is_rejected_not_silently_overwritten():
+    """同一条视频（同 `sample_id`）在一份草案里出现两次 ⇒ 必须**报错**，不许静默处理。
+
+    为什么这条关键：草案的特征矩阵是 ``{sample_id: 判定}``，
+    重复键会**静默覆盖** —— `total` 仍是 1、`unique_videos` 仍是 1、
+    `sample_ids` 却记着 2 条。也就是说**任何聚合结果看不出来异常**，
+    只有把"重复"这件事本身当成错误才拦得住。
+    （本项目的对照教训：静默去重会让人以为"我给了 10 条"。）
+    """
+    dup = [_sample("A1", "authorA"), _sample("A1", "authorA")]
+    with pytest.raises(ValueError, match="重复 sample_id"):
+        T.build_draft(
+            group=T.group_key(category="配饰", mechanism="佩戴体验",
+                              presentation="口播+特写"),
+            samples=dup)
+
+
+def test_duplicate_sample_id_would_have_hidden_a_degraded_version():
+    """把"静默覆盖"的后果也钉住：**后传入的那一条会顶掉前一条**。
+
+    这里模拟"带画面观测的版本 + 没拿到观测的重拆版本"同时进来：
+    两次的顺序不同，聚合出的结果就不同 —— 也就是
+    "我到底算的是哪一版"取决于**参数顺序**，而报告里完全看不出来
+    （`total`/`unique_videos` 都一样）。
+    这正是 `_assert_unique_samples` 要挡的形态；挡的方式是**报错**，
+    不是替调用方挑一个。
+    """
+    good = _sample("A1", "authorA")                                  # 有画面描述
+    degraded = _sample("A1", "authorA", visual="", onscreen="")      # 没拿到观测/屏上文字
+    assert T.evaluate_sample(good) != T.evaluate_sample(degraded), "两条样本本身就应当不同"
+
+    # 直接照抄 build_draft 里那句矩阵构造，展示"顺序决定结果"
+    m_good_first = {s.sample_id: T.evaluate_sample(s) for s in (good, degraded)}
+    m_bad_first = {s.sample_id: T.evaluate_sample(s) for s in (degraded, good)}
+    assert m_good_first != m_bad_first, "顺序反了结果就反了 ⇒ 不许靠顺序决定用哪一版"
+
+
+def test_draft_meeting_all_gates_is_candidate():
+    draft = T.build_draft(
+        group=T.group_key(category="配饰", mechanism="佩戴体验", presentation="口播+特写"),
+        samples=_ten_samples())
+    assert draft.status == "CANDIDATE"
+    assert draft.diversity["distribution"] == {"a": 4, "b": 3, "c": 3}
+
+
+def test_synthetic_samples_are_declared_as_limitation():
+    draft = T.build_draft(
+        group=T.group_key(category="配饰", mechanism="佩戴体验", presentation="口播+特写"),
+        samples=[_sample(f"v{i:02d}", "a", is_synthetic=True) for i in range(10)])
+    assert any("合成夹具" in x for x in draft.limitations)
+
+
+def test_insufficient_feature_is_not_written_into_required():
+    """可观察 0 条的特征只能进 `observable_only`，**不得进 required**。"""
+    samples = [_sample(f"v{i:02d}", "a", with_evidence=False) for i in range(10)]
+    draft = T.build_draft(
+        group=T.group_key(category="x", mechanism="y", presentation="z"),
+        samples=samples)
+    assert all(r["feature"] not in {s.feature for s in draft.feature_support
+                                    if s.level == C.FEATURE_INSUFFICIENT}
+               for r in draft.body["required"])
+    assert draft.body["observable_only"]
+
+
+def test_duration_range_is_a_planning_range_not_a_hard_cut():
+    draft = T.build_draft(
+        group=T.group_key(category="x", mechanism="y", presentation="z"),
+        samples=_ten_samples(), duration_range_ms=(30000, 90000))
+    assert draft.body["duration_range_ms"] == [30000, 90000]
+    assert "非硬切" in draft.body["duration_policy"]
+
+
+# ==================================================================== EditPlan 版本
+
+def _draft_v1():
+    return T.build_draft(
+        group=T.group_key(category="配饰", mechanism="佩戴体验", presentation="口播+特写"),
+        samples=_ten_samples())
+
+
+def test_old_editplan_still_parses_against_its_own_version():
+    """T17："改模板产生新版本，旧 EditPlan 仍能解析原版本"。"""
+    v1 = _draft_v1()
+    plan = T.make_plan("tv-1", v1, note="旧作品引用")
+    # v2 换了样本集 → 强特征可能变少
+    v2 = T.build_draft(
+        group=v1.group_key,
+        samples=[_sample(f"v{i:02d}", "a", visual="只有一段描述") for i in range(10)])
+    # 计划仍按 v1 的 body 解析，且**不被静默升级到 v2**
+    resolved = T.parse_plan(plan, v1.body, version_id="tv-1", rule_version=v1.rule_version)
+    assert resolved["template_version_id"] == "tv-1"
+    assert set(resolved["required"]) == {r["feature"] for r in v1.body["required"]}
+    if v2.body["required"] != v1.body["required"]:
+        assert set(plan["required"]) != {r["feature"] for r in v2.body["required"]}
+    with pytest.raises(ValueError):
+        T.parse_plan(plan, v2.body, version_id="tv-2", rule_version=v2.rule_version)
+
+
+def test_plan_rejects_mismatched_rule_version():
+    v1 = _draft_v1()
+    plan = T.make_plan("tv-1", v1)
+    with pytest.raises(ValueError):
+        T.parse_plan(plan, v1.body, version_id="tv-1", rule_version="p4-template-v99")
+
+
+def test_plan_required_must_exist_in_the_version_body():
+    v1 = _draft_v1()
+    plan = T.make_plan("tv-1", v1)
+    plan["required"] = list(plan["required"]) + ["并不存在的特征"]
+    with pytest.raises(ValueError):
+        T.parse_plan(plan, v1.body, version_id="tv-1", rule_version=v1.rule_version)
+
+
+def test_sample_hash_is_order_insensitive():
+    """样本集合相同、顺序不同 ⇒ 同一份输入（否则会凭空多出一个版本）。"""
+    a, b = _sample("v01", "a"), _sample("v02", "b")
+    d1 = T.build_draft(group=T.group_key(category="x", mechanism="y", presentation="z"),
+                       samples=[a, b])
+    d2 = T.build_draft(group=T.group_key(category="x", mechanism="y", presentation="z"),
+                       samples=[b, a])
+    assert d1.sample_hash == d2.sample_hash
