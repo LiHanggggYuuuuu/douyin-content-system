@@ -34,17 +34,30 @@ def _include_object(obj, name, type_, reflected, compare_to):
 
 
 def _database_url() -> str:
+    """优先使用调用方注入的 URL（程序化迁移/测试必须能指向临时库），
+    其次回落到应用配置。禁止在迁移中依赖隐式的生产路径。"""
+    injected = config.get_main_option("sqlalchemy.url")
+    if injected:
+        return injected
     return app_config.DATABASE_URL
+
+
+def _common_opts() -> dict:
+    return {
+        "target_metadata": target_metadata,
+        "include_object": _include_object,
+        # SQLite 的 ALTER 能力有限：批处理模式让后续加列/改约束可生成可执行脚本
+        "render_as_batch": _database_url().startswith("sqlite"),
+    }
 
 
 def run_migrations_offline() -> None:
     """离线模式：仅生成 SQL，不连库。"""
     context.configure(
         url=_database_url(),
-        target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
-        include_object=_include_object,
+        **_common_opts(),
     )
     with context.begin_transaction():
         context.run_migrations()
@@ -58,11 +71,7 @@ def run_migrations_online() -> None:
         poolclass=pool.NullPool,
     )
     with connectable.connect() as connection:
-        context.configure(
-            connection=connection,
-            target_metadata=target_metadata,
-            include_object=_include_object,
-        )
+        context.configure(connection=connection, **_common_opts())
         with context.begin_transaction():
             context.run_migrations()
 

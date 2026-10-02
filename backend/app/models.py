@@ -1,9 +1,10 @@
 """PRD 6.2 核心数据模型。五服务模块共用一套 ORM。"""
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 
 from sqlalchemy import (
-    Boolean, DateTime, Float, ForeignKey, Integer, JSON, String, Text, func,
+    Boolean, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text,
+    UniqueConstraint, func,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -138,6 +139,11 @@ class VideoOut(Base):
     draft_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     file_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     status: Mapped[str] = mapped_column(String(32), default="生成中")  # 生成中/待微调/已发布
+    # P1：商品绑定状态（契约 §3）。旧库中无商品关系的成片迁移时标 LEGACY_UNBOUND：
+    # 允许查看/下载，但不能冒充已通过新生产门控；新的正式生产入口必须走商品绑定。
+    binding_state: Mapped[str] = mapped_column(
+        String(32), default="UNBOUND", server_default="UNBOUND", index=True
+    )  # UNBOUND / LEGACY_UNBOUND / BOUND
     publish_platform: Mapped[str | None] = mapped_column(String(64), nullable=True)
     publish_link: Mapped[str | None] = mapped_column(String(512), nullable=True)
     publish_title: Mapped[str | None] = mapped_column(String(512), nullable=True)
@@ -226,3 +232,1013 @@ class Task(Base):
     error: Mapped[str] = mapped_column(String(512), default="")           # 失败原因
     created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=func.now(), onupdate=func.now())
+
+
+# ---------------------------------------------------------------- 持久作业（P1，契约 §10）
+def _utcnow() -> datetime:
+    """朴素 UTC（存储统一 UTC；接口层负责按 RFC3339 带 Z 返回）。"""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _iso(value: datetime | None) -> str | None:
+    """时间序列化助手。
+
+    统一走一个函数而不是各处手写 ``.isoformat()``：漏掉 None 判断会在
+    空值上报 ``AttributeError``，而这类错误往往只在"刚建好的记录"上出现，
+    正好是最需要看页面的时候。
+    """
+    return value.isoformat() if value else None
+
+
+class Job(Base):
+    """持久作业。状态、租约与重试为跨进程可恢复的权威记录。
+
+    状态机（契约 §10）：
+        QUEUED -> RUNNING -> SUCCEEDED | PARTIAL | FAILED | WAITING_INPUT | RETRY_WAIT
+        RETRY_WAIT -> QUEUED（到期且重试预算未耗尽）
+        WAITING_INPUT -> QUEUED（用户处理或依赖恢复后，重新验证输入）
+        RUNNING -> CANCEL_REQUESTED -> CANCELLED
+        QUEUED -> CANCELLED
+        RUNNING 且租约过期 -> INTERRUPTED -> QUEUED | WAITING_INPUT
+    """
+    __tablename__ = "jobs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)          # UUID 字符串
+    type: Mapped[str] = mapped_column(String(64), index=True)
+    input_payload: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    input_hash: Mapped[str] = mapped_column(String(64), default="", index=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    retry_of: Mapped[str | None] = mapped_column(String(36), nullable=True)  # 显式重试指向原作业
+
+    status: Mapped[str] = mapped_column(String(24), default="QUEUED", index=True)
+    active_stage: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    attempt: Mapped[int] = mapped_column(Integer, default=0)              # 首次之外的重试次数
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    owner_token: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    next_run_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    payload_summary: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("type", "idempotency_key", name="uq_jobs_type_idempotency_key"),
+    )
+
+
+class JobStage(Base):
+    """作业阶段。unique(job_id, stage_name, input_hash) 保证阶段提交幂等。"""
+    __tablename__ = "job_stages"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    job_id: Mapped[str] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), index=True)
+    stage_name: Mapped[str] = mapped_column(String(64))
+    input_hash: Mapped[str] = mapped_column(String(64), default="")
+    status: Mapped[str] = mapped_column(String(24), default="PENDING")   # PENDING/RUNNING/DONE/FAILED
+    attempt: Mapped[int] = mapped_column(Integer, default=0)
+    artifact_manifest: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    error: Mapped[str | None] = mapped_column(String(512), nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("job_id", "stage_name", "input_hash",
+                         name="uq_job_stages_job_stage_input"),
+    )
+
+
+class JobArtifact(Base):
+    """阶段产物。临时文件存在不算成功：只有 commit_state=COMMITTED 才是有效产物。"""
+    __tablename__ = "job_artifacts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    job_id: Mapped[str] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), index=True)
+    stage_name: Mapped[str] = mapped_column(String(64))
+    temp_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    path_relative_to_data_root: Mapped[str] = mapped_column(String(1024))
+    sha256: Mapped[str] = mapped_column(String(64), index=True)
+    size: Mapped[int] = mapped_column(Integer, default=0)
+    media_type: Mapped[str] = mapped_column(String(64), default="")
+    producer_version: Mapped[str] = mapped_column(String(64), default="")
+    commit_state: Mapped[str] = mapped_column(String(24), default="PENDING", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    committed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    __table_args__ = (
+        Index("ix_job_artifacts_job_stage", "job_id", "stage_name"),
+    )
+
+
+class SchemaMigrationLog(Base):
+    """迁移审计：每次受控迁移尝试一条记录（含实际应用的版本与备份路径）。"""
+    __tablename__ = "schema_migrations_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    mode: Mapped[str] = mapped_column(String(16))                        # FRESH/CURRENT/ADOPTED/UPGRADED
+    from_revision: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    to_revision: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    applied_revisions: Mapped[list] = mapped_column(JSON, default=list)
+    backup_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    skipped_backup_reason: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    adopted: Mapped[bool] = mapped_column(Boolean, default=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    success: Mapped[bool] = mapped_column(Boolean, default=True)
+    error: Mapped[str | None] = mapped_column(String(512), nullable=True)
+
+
+# --------------------------------------------------------------------------
+# P2 只读选品桥（契约 §2 所有权与同步）
+# 这里只存"源侧的只读镜像"与"映射关系"，**不存**源库业务状态的权威副本：
+# 任何生产门控都必须回读最新成功快照，不能拿内容侧缓存冒充最新确认（T09）。
+# --------------------------------------------------------------------------
+
+
+class SelectionSyncRun(Base):
+    """每次同步尝试一条记录。失败 run 必须独立留痕，不能污染最后一次成功。"""
+
+    __tablename__ = "selection_sync_runs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    source_system: Mapped[str] = mapped_column(String(64))
+    trigger: Mapped[str] = mapped_column(String(16), default="MANUAL")   # MANUAL/SCHEDULED
+    status: Mapped[str] = mapped_column(String(16), default="RUNNING")   # RUNNING/SUCCESS/FAILED
+    started_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    snapshot_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    records_read: Mapped[int] = mapped_column(Integer, default=0)
+    records_written: Mapped[int] = mapped_column(Integer, default=0)
+    absent_marked: Mapped[int] = mapped_column(Integer, default=0)
+    empty_source_warning: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class SelectionSnapshot(Base):
+    """不可变快照。``is_complete`` 为假时**禁止**标记源记录消失。"""
+
+    __tablename__ = "selection_snapshots"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    run_id: Mapped[str] = mapped_column(String(36))
+    schema_version: Mapped[str] = mapped_column(String(16), default="1.0")
+    source_system: Mapped[str] = mapped_column(String(64))
+    source_db_identity: Mapped[str] = mapped_column(String(128), default="")
+    captured_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    source_hash: Mapped[str] = mapped_column(String(64))
+    preferences_hash: Mapped[str] = mapped_column(String(64), default="")
+    is_complete: Mapped[bool] = mapped_column(Boolean, default=True)
+    # 审核完整性：缺 retracted_at 一类列时为 False → 生产门控必须阻断
+    source_review_complete: Mapped[bool] = mapped_column(Boolean, default=True)
+    missing_fields: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    note: Mapped[str | None] = mapped_column(String(512), nullable=True)
+
+
+class SelectionItem(Base):
+    """快照内单条源记录。不可变。"""
+
+    __tablename__ = "selection_items"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    snapshot_id: Mapped[str] = mapped_column(String(36))
+    source_record_id: Mapped[str] = mapped_column(String(64))
+    source_kind: Mapped[str] = mapped_column(String(24))                 # product/trend/category
+    batch_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    product_name: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    selection_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    retracted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 旧 missing_dims=NULL 必须转成 True，不能理解成"无缺失"
+    unknown_dimensions: Mapped[bool] = mapped_column(Boolean, default=False)
+    record_hash: Mapped[str] = mapped_column(String(64))
+    source_payload: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class SourceProductLink(Base):
+    """来源键 → 内容商品的映射。``present`` 只在完整成功快照后才允许变化。"""
+
+    __tablename__ = "source_product_links"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    source_system: Mapped[str] = mapped_column(String(64))
+    source_record_id: Mapped[str] = mapped_column(String(64))
+    content_product_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    batch_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_snapshot_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    present: Mapped[bool] = mapped_column(Boolean, default=True)
+    absent_since: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+class SelectionSyncState(Base):
+    """"最新成功指针"单行表。只有整轮成功才允许切换。"""
+
+    __tablename__ = "selection_sync_state"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    source_system: Mapped[str] = mapped_column(String(64))
+    latest_success_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    latest_success_snapshot_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    latest_success_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+# ------------------------------------------------------- P2.2 内容商品 / 变体 / 事实
+class ContentProduct(Base):
+    """内容侧商品。**同名不自动合并** —— 故意没有 name 唯一约束。
+
+    ``production_state`` 只表达"内容侧做到哪一步"，**不复制源审核状态**；
+    源资格永远实时核验（见 ``services/source_eligibility.py``）。
+    """
+
+    __tablename__ = "content_products"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    name: Mapped[str] = mapped_column(String(512))
+    category: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    production_state: Mapped[str] = mapped_column(String(32), default="DRAFT")
+    primary_source_link_id: Mapped[str | None] = mapped_column(
+        String(36), nullable=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    note: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+class ProductVariant(Base):
+    """商品规格。身份靠**人工给出的 variant_key**，JSON 属性不能替代显式 id。"""
+
+    __tablename__ = "product_variants"
+    __table_args__ = (
+        UniqueConstraint("product_id", "variant_key", name="uq_product_variants_product_key"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    product_id: Mapped[str] = mapped_column(String(36))
+    variant_key: Mapped[str] = mapped_column(String(128))
+    attributes: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    merchant_product_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # 字符串列：前导零不丢失（T08 明确要求）
+    merchant_sku_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    physical_batch: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # 到货状态只由店主输入写入，不能按日期自行认定
+    arrival_state: Mapped[str] = mapped_column(String(32), default="UNKNOWN")
+    arrival_confirmed_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True)
+    arrival_confirmed_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+class ProductFactVersion(Base):
+    """事实版本。**不可变** —— 修订产生新版本，不 UPDATE 旧行。"""
+
+    __tablename__ = "product_fact_versions"
+    __table_args__ = (
+        UniqueConstraint("variant_id", "version",
+                         name="uq_product_fact_versions_variant_version"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    variant_id: Mapped[str] = mapped_column(String(36))
+    version: Mapped[int] = mapped_column(Integer)
+    facts: Mapped[dict] = mapped_column(JSON, default=dict)
+    unknowns: Mapped[list] = mapped_column(JSON, default=list)
+    facts_hash: Mapped[str] = mapped_column(String(64))
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    approved_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+class ProductionGateCheck(Base):
+    """提交/开始/最终确认/发布四处核验的留痕。"""
+
+    __tablename__ = "production_gate_checks"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    checkpoint: Mapped[str] = mapped_column(String(24))
+    target_kind: Mapped[str] = mapped_column(String(24))
+    target_id: Mapped[str] = mapped_column(String(36))
+    allowed: Mapped[bool] = mapped_column(Boolean, default=False)
+    reason_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    detail: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    source_reachable: Mapped[bool] = mapped_column(Boolean, default=True)
+    snapshot_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    checked_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+class ResearchTask(Base):
+    """研究任务。固定本次输入的快照 id 与偏好版本。"""
+
+    __tablename__ = "research_tasks"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    purpose: Mapped[str] = mapped_column(String(64))
+    target_ids: Mapped[list] = mapped_column(JSON, default=list)
+    selection_snapshot_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    preferences_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    budget: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="DRAFT")
+    job_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    note: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+# ================================================================ P3 候选发现
+#
+# 契约 §3 / §5，主 PRD §6 D-01～D-04，实施手册 §7。
+# 五条决定表结构的关键规则（写在这里，避免后来者"顺手优化"掉）：
+#
+# 1. **平台内去重、跨平台不合并**：候选的身份唯一约束是
+#    ``(platform, platform_video_id)``。只用视频 ID 字符串会把两个平台的
+#    视频错误合并（T13 专门构造了这个场景）。
+# 2. **重复发现增加来源记录与指标快照，不增加独立样本数**（D-04）：
+#    因此"命中"独立成 ``discovery_occurrences`` 表，候选行上只保留
+#    ``occurrence_count``；样本数统计一律用候选**行数**，不用命中行数。
+# 3. **未知不是 0**（契约 §5）：所有指标列可空，且**不给 0 默认值**。
+#    给默认值等于把"没取到"写成"确实是 0"，会污染表现分档。
+# 4. **无法标识的候选不丢弃**（契约 §5）：``quarantined`` 标记 + 原因，
+#    保留可见、人工可处理。丢弃会让"来源给了东西但没法用"从报告里消失。
+# 5. **反馈必须记录人和理由**（D-04）：``reason`` 非空，且反馈是**追加**的
+#    事件记录，不覆盖历史。
+
+
+class DiscoveryChannel(Base):
+    """来源通道的人工维护列表（P3.1）。
+
+    ``display_name`` 只给人看，**判定一律走 ``account_id`` / ``url``** ——
+    同名账号完全可能是两个不同的人。只有名称、没有有效 ID/链接的记录
+    仍然入表（人工维护需要看到它），但 ``configured`` 判定为假。
+    """
+
+    __tablename__ = "discovery_channels"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(24))          # SEARCH / AUTHOR / MANUAL_IMPORT
+    provider: Mapped[str] = mapped_column(String(32))      # douyin / local ...
+    display_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    account_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    note: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    #: 最近一次诊断结果（登录失效 / 限流 / 结构变化都要留痕）
+    last_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    failure_reason: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+    @property
+    def has_identity(self) -> bool:
+        return bool((self.account_id or "").strip()) or bool((self.url or "").strip())
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "kind": self.kind, "provider": self.provider,
+            "display_name": self.display_name, "account_id": self.account_id,
+            "url": self.url, "enabled": self.enabled, "note": self.note,
+            "has_identity": self.has_identity,
+            "configured": self.enabled and (self.kind != "AUTHOR" or self.has_identity),
+            "last_status": self.last_status, "failure_reason": self.failure_reason,
+            "last_checked_at": _iso(self.last_checked_at),
+        }
+
+
+class DiscoveryCapabilityHealth(Base):
+    """采集能力健康快照（D-01：状态、最近验证时间、验证查询、返回字段、失败原因）。
+
+    保留**历史**而不是只存当前值：一次 "OK" 与一次 "AUTH_REQUIRED" 交替出现
+    本身就是重要信息（说明登录在失效），只存最新值会把这条线索抹掉。
+
+    ``is_fixture`` 必须落库：判定"自动发现可用"时要能排除夹具样本，
+    而排除依据不能只存在于内存里。
+    """
+
+    __tablename__ = "discovery_capability_health"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(32))
+    provider_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    capability: Mapped[str] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(32))
+    configured: Mapped[bool] = mapped_column(Boolean, default=True)
+    usable: Mapped[bool] = mapped_column(Boolean, default=False)
+    verify_query: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    returned_fields: Mapped[list] = mapped_column(JSON, default=list)
+    failure_reason: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    blocked_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    is_fixture: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    round_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    verified_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "provider": self.provider,
+            "provider_version": self.provider_version,
+            "capability": self.capability, "status": self.status,
+            "configured": self.configured, "usable": self.usable,
+            "verify_query": self.verify_query,
+            "returned_fields": self.returned_fields or [],
+            "failure_reason": self.failure_reason, "blocked_by": self.blocked_by,
+            "is_fixture": self.is_fixture,
+            "verified_at": _iso(self.verified_at),
+        }
+
+
+class DiscoveryRound(Base):
+    """一轮候选发现（P3.1 的"每轮最多 10 查询、每查询 30 样本"落在这里）。"""
+
+    __tablename__ = "discovery_rounds"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    #: FULL（有自动来源可用）/ MANUAL_ONLY（人工导入兜底）
+    mode: Mapped[str] = mapped_column(String(16), default="FULL")
+    status: Mapped[str] = mapped_column(String(24), default="RUNNING", index=True)
+    provider: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    provider_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    #: 本轮是否由夹具数据产生。**夹具轮次不得用于宣布"自动发现可用"。**
+    is_fixture: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    queries: Mapped[list] = mapped_column(JSON, default=list)
+    budget: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    #: 降级决策（模式、原因、下一步、是否阻塞自动发现验收）
+    degrade: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    stop_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    discovered_count: Mapped[int] = mapped_column(Integer, default=0)
+    #: 独立样本数 = 候选**行数**（重复发现不增加这个数）
+    independent_sample_count: Mapped[int] = mapped_column(Integer, default=0)
+    occurrence_count: Mapped[int] = mapped_column(Integer, default=0)
+    quarantined_count: Mapped[int] = mapped_column(Integer, default=0)
+    #: 不可用来源单独退场时的说明（人话，供 UI 直接展示）
+    degrade_reason: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    #: 人工导入兜底时保留的待研究任务（D-01：源不可用时保留任务）
+    research_task_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    job_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    note: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "mode": self.mode, "status": self.status,
+            "provider": self.provider, "provider_version": self.provider_version,
+            "is_fixture": self.is_fixture, "queries": self.queries or [],
+            "budget": self.budget, "degrade": self.degrade,
+            "stop_reason": self.stop_reason,
+            "discovered_count": self.discovered_count,
+            "independent_sample_count": self.independent_sample_count,
+            "occurrence_count": self.occurrence_count,
+            "quarantined_count": self.quarantined_count,
+            "degrade_reason": self.degrade_reason,
+            "research_task_id": self.research_task_id, "job_id": self.job_id,
+            "note": self.note,
+            "started_at": _iso(self.started_at), "finished_at": _iso(self.finished_at),
+        }
+
+
+class DiscoveryCandidate(Base):
+    """候选池中的一个**独立样本**（平台内按视频 ID 去重后的唯一一行）。"""
+
+    __tablename__ = "discovery_candidates"
+    __table_args__ = (
+        # 平台内按视频 ID 去重；跨平台**不合并**（T13）
+        UniqueConstraint("platform", "platform_video_id",
+                         name="uq_discovery_candidate_identity"),
+        # 无法标识时的兜底唯一性：NULL 不参与唯一性判定，所以可标识的行
+        # （fingerprint 恒为 NULL）不受影响。没有它，同一条"取不到 ID 的
+        # 残缺条目"会**每轮各插一行**，候选池会被同一堆垃圾撑大。
+        UniqueConstraint("platform", "local_fingerprint",
+                         name="uq_discovery_candidate_local_fingerprint"),
+        Index("ix_discovery_candidate_round", "first_round_id"),
+        Index("ix_discovery_candidate_tier", "tier"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    platform: Mapped[str] = mapped_column(String(16))
+    #: 无法标识时为 NULL（此时 quarantined=True，仍保留可见）
+    platform_video_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    #: 平台 ID 取不到时的本地指纹（``platform|author_id|title`` 的 sha1 前 16 位）。
+    #: **不是**平台 ID，所以不放进 ``platform_video_id`` —— 把它塞进那一列会让
+    #: "这行的身份是平台给的还是我们自己编的"变成一个需要猜的问题。
+    local_fingerprint: Mapped[str | None] = mapped_column(
+        String(32), nullable=True, index=True)
+    source_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    author_id: Mapped[str | None] = mapped_column(String(256), nullable=True, index=True)
+    author_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    title: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    # 指标：None = 未知，**不是 0**（契约 §5）
+    like_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    comment_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    collect_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    share_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    play_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    #: 累积的命中原因（D-04：保留所有命中原因，不因去重而丢）
+    matched_by: Mapped[list] = mapped_column(JSON, default=list)
+    #: 字段覆盖情况 {requested, received, missing_fields}
+    coverage: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    #: 适配分与覆盖率（D-03：归一化分 + 覆盖率必须分开呈现）
+    adaptation: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    #: 表现分档（D-03：可比较样本不足时写"待验证"，不强行给档）
+    performance: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    #: 可解释性：为什么推荐 / 缺哪些证据 / 是高互动候选还是人工试验
+    explainability: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    #: 分层结果（PRIORITY / EXPLORE / LOW / INSUFFICIENT_COVERAGE / None）
+    tier: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+    #: 现状：NEW / DEEP_DIVE / KEPT / REJECTED / STRUCTURE_ONLY / SAME_PRODUCT_PENDING
+    status: Mapped[str] = mapped_column(String(32), default="NEW", index=True)
+    #: 样本计数恒为 1（每行就是一个独立样本）—— 保留此列是为了让"样本数 =
+    #: 满足条件的行数"这条口径在表结构上可见，避免有人拿命中数当样本数。
+    independent_sample: Mapped[bool] = mapped_column(Boolean, default=True)
+    occurrence_count: Mapped[int] = mapped_column(Integer, default=0)
+    manual_added: Mapped[bool] = mapped_column(Boolean, default=False)
+    manual_reason: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    #: 无法标识的候选：保留可见、人工可处理（契约 §5）
+    quarantined: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    quarantine_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    #: 是否被选入本轮深拆（配额 6/2/2：priority / control / explore）
+    deep_dive_bucket: Mapped[str | None] = mapped_column(String(16), nullable=True)
+
+    first_round_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "platform": self.platform,
+            "platform_video_id": self.platform_video_id,
+            "local_fingerprint": self.local_fingerprint,
+            "source_url": self.source_url,
+            "author_id": self.author_id, "author_name": self.author_name,
+            "title": self.title, "published_at": _iso(self.published_at),
+            "metrics": {
+                "like_count": self.like_count, "comment_count": self.comment_count,
+                "collect_count": self.collect_count, "share_count": self.share_count,
+                "play_count": self.play_count, "duration_ms": self.duration_ms,
+            },
+            "matched_by": self.matched_by or [],
+            "coverage": self.coverage, "adaptation": self.adaptation,
+            "performance": self.performance, "explainability": self.explainability,
+            "tier": self.tier, "status": self.status,
+            "independent_sample": self.independent_sample,
+            "occurrence_count": self.occurrence_count,
+            "manual_added": self.manual_added, "manual_reason": self.manual_reason,
+            "quarantined": self.quarantined,
+            "quarantine_reason": self.quarantine_reason,
+            "deep_dive_bucket": self.deep_dive_bucket,
+            "first_seen_at": _iso(self.first_seen_at),
+            "last_seen_at": _iso(self.last_seen_at),
+        }
+
+
+class DiscoveryOccurrence(Base):
+    """一次"发现到该候选"的记录（含当时的指标快照）。
+
+    D-04 原文：*重复发现增加来源记录和指标快照，不增加独立样本数*。
+    所以这张表是**追加**的：同一条视频被两个通道命中就有两行，
+    各自的通道、查询、命中原因、指标快照都要留下。
+    """
+
+    __tablename__ = "discovery_occurrences"
+    __table_args__ = (Index("ix_discovery_occurrence_candidate", "candidate_id"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    candidate_id: Mapped[str] = mapped_column(
+        ForeignKey("discovery_candidates.id", ondelete="CASCADE"), index=True)
+    round_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    #: SEARCH / AUTHOR / MANUAL_IMPORT
+    channel: Mapped[str] = mapped_column(String(24))
+    query_text: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    author_ref: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    matched_by: Mapped[list] = mapped_column(JSON, default=list)
+    #: 本次观测到的指标（可能为 None：未知不补 0）
+    metrics: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    #: 原始响应在本机产物库的引用（正文不落业务表）
+    raw_artifact_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    is_fixture: Mapped[bool] = mapped_column(Boolean, default=False)
+    captured_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "candidate_id": self.candidate_id,
+            "round_id": self.round_id, "channel": self.channel,
+            "query_text": self.query_text, "author_ref": self.author_ref,
+            "matched_by": self.matched_by or [], "metrics": self.metrics,
+            "raw_artifact_id": self.raw_artifact_id,
+            "is_fixture": self.is_fixture,
+            "captured_at": _iso(self.captured_at),
+        }
+
+
+class DiscoveryFeedback(Base):
+    """候选反馈（D-04 的五类）。**追加**记录，不覆盖历史；理由必填。"""
+
+    __tablename__ = "discovery_feedback"
+    __table_args__ = (Index("ix_discovery_feedback_candidate", "candidate_id"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    candidate_id: Mapped[str] = mapped_column(
+        ForeignKey("discovery_candidates.id", ondelete="CASCADE"), index=True)
+    #: KEEP / IRRELEVANT / NOT_FILMABLE / STRUCTURE_ONLY / SAME_PRODUCT_PENDING
+    kind: Mapped[str] = mapped_column(String(32))
+    person: Mapped[str] = mapped_column(String(64))
+    #: 理由必填（D-04："记录人和理由"）—— 没有理由的拒绝无法复盘
+    reason: Mapped[str] = mapped_column(String(1024))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "candidate_id": self.candidate_id,
+            "kind": self.kind, "person": self.person, "reason": self.reason,
+            "created_at": _iso(self.created_at),
+        }
+
+
+class DiscoveryPreferenceProposal(Base):
+    """**可审阅**的偏好候选（P3.2）。
+
+    PRD 原文：*仅调整可审阅的偏好候选，不立即训练黑箱评分*。
+    因此这里存的是"建议怎么改偏好"，带证据与人工审阅结果，
+    **不是**可被算法直接读取的权重 —— 权重只有人工接受后才由既有偏好链路写入。
+    """
+
+    __tablename__ = "discovery_preference_proposals"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    #: KEYWORD / BLACKLIST / WEIGHT / SEED_SOURCE
+    kind: Mapped[str] = mapped_column(String(24))
+    proposal: Mapped[dict] = mapped_column(JSON, default=dict)
+    #: 支撑证据（哪些反馈、多少条）
+    evidence: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="PENDING", index=True)
+    reviewed_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    review_reason: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "kind": self.kind, "proposal": self.proposal or {},
+            "evidence": self.evidence, "status": self.status,
+            "reviewed_by": self.reviewed_by, "review_reason": self.review_reason,
+            "created_at": _iso(self.created_at), "reviewed_at": _iso(self.reviewed_at),
+        }
+
+
+# ================================================================ P4 多模态拆解
+#
+# 契约 §3 / §6，主 PRD §6 E-01～E-02，实施手册 §8。
+# 七条决定表结构的关键规则（写在这里，避免后来者"顺手优化"掉）：
+#
+# 1. **拆解版本不可变**（契约 §6）：`breakdown_versions` 只**追加**，不做 UPDATE。
+#    人工改一处口播识别后，"当时看到的是什么"必须还能翻出来 ——
+#    覆盖旧行等于把追溯链剪断。
+# 2. **同输入幂等**：`unique(reference_id, input_hash)`。输入 = 媒体文件哈希 +
+#    `input_version` + 模型版本 + 提示词版本。**人工修订必须抬 `input_version`**，
+#    否则"同一份输入只能有一份拆解"与"修订产生新版本"这两条会互相打架。
+# 3. **每个判断都能回到证据**（契约 §6）：segment 的 `evidence_ids` 指向
+#    `evidence_items`；**空证据的条目只能进 `uncertainties`，不计共性**。
+# 4. **音轨存在不等于有人声**（契约 §6）：`transcript_status` 必须把
+#    「无人声（这是**成功**）」与「ASR 报错（这是**失败**）」分开。
+#    压成一个"失败"，无声片的正常结果就会被误报成故障。
+# 5. **模板名不是唯一键**（契约 §3）：`template_families.name` 可改，
+#    内容唯一性由 `(category, mechanism, presentation)` 承担。
+# 6. **门槛未满只能出观察/试用**（手册 §8 P4.2）：`template_versions.status`
+#    由门槛判定写入。**不足 10 条独立视频 / 3 作者 / 单作者占比 >40% 时，
+#    不得写 `CANDIDATE`** —— 这条是防自催眠，不是"以后再收紧"。
+# 7. **旧的 `templates` 表保留不迁**（契约 §3）：P4 的模板是"分组 + 版本 + 门槛"
+#    的新口径，与旧表不是同一个概念；旧模板继续可用，但不冒充新口径的样本。
+
+#: `transcript_status` 的取值。**`NO_SPEECH` 是成功，不是失败。**
+TRANSCRIPT_STATUSES: tuple[str, ...] = (
+    "OK",             # 有人声且转写成功
+    "NO_SPEECH",      # 音轨存在但没有可用人声（契约 §6 原文那句话）
+    "NO_AUDIO_TRACK", # 压根没有音轨
+    "FAILED",         # 转写器报错 —— 只有它算失败
+    "SKIPPED",        # 未尝试（如视频未取到）
+)
+
+#: `template_versions.status` 的取值（由门槛判定写入，不由调用方自选）。
+TEMPLATE_STATUSES: tuple[str, ...] = (
+    "OBSERVATION",  # 样本不足，只能"观察"
+    "TRIAL",        # 够门槛但人工试用中
+    "CANDIDATE",    # 达门槛（10 条 / 3 作者 / 单作者 ≤40%）
+    "ACTIVE",
+    "RETIRED",
+)
+
+#: 门槛（手册 §8 P4.2 原文）。改这三个数要同时改 `template_gate()`，
+#: 并且必须重跑 T17 —— 它验的就是这三个数的分界。
+TEMPLATE_MIN_UNIQUE_VIDEOS = 10
+TEMPLATE_MIN_AUTHORS = 3
+TEMPLATE_MAX_AUTHOR_SHARE = 0.40
+
+
+class ReferenceVideo(Base):
+    """可访问的参考视频（P4 输入）。
+
+    ``rights_scope`` 恒为 ``reference``：契约 §3/§11 明确
+    **参考视频即使手工打成 ready，也仍被 rights_scope 硬门控排除在生产素材池之外**。
+    这不是"默认值"，是"唯一合法值"——写别的值需要先改契约。
+
+    ⚠️ `platform_video_id` 用 `SYN-` 前缀的合成夹具**照样入表**，
+    但 `is_synthetic=True` 必须落库：判定"这条拆解能不能进共性统计"时要能筛。
+    """
+
+    __tablename__ = "reference_videos"
+    __table_args__ = (
+        # 契约 §3：unique(platform, platform_video_id) —— 平台内唯一，跨平台不合并
+        UniqueConstraint("platform", "platform_video_id",
+                         name="uq_reference_videos_platform_video"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    platform: Mapped[str] = mapped_column(String(32), index=True)
+    platform_video_id: Mapped[str] = mapped_column(String(128))
+    title: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    author_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    #: 媒体产物 id（指向 assets / job_artifacts）。取不到媒体时可以只有元数据。
+    media_artifact_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    #: 本机媒体文件路径 —— 只由服务端写入，API 不接受任意路径（契约 §11）
+    media_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    #: 媒体文件 SHA-256，拆解 input_hash 的组成部分
+    media_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    #: ffprobe 原始元数据（时长/编码/分辨率/音轨是否存在）
+    probe: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    rights_scope: Mapped[str] = mapped_column(String(24), default="reference")
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    #: 人工备注（如"这个窗口是给 T17 的 4/3/3 分布用的"）
+    note: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "platform": self.platform,
+            "platform_video_id": self.platform_video_id, "title": self.title,
+            "author_id": self.author_id, "published_at": _iso(self.published_at),
+            "media_artifact_id": self.media_artifact_id,
+            "media_path": self.media_path, "media_sha256": self.media_sha256,
+            "duration_ms": self.duration_ms, "probe": self.probe,
+            "rights_scope": self.rights_scope, "is_synthetic": self.is_synthetic,
+            "note": self.note, "created_at": _iso(self.created_at),
+        }
+
+
+class EvidenceItem(Base):
+    """证据最小单位（契约 §3 `evidence_items`）。
+
+    **每一段口播、每一屏文字、每一次商品出现、每一次转场，都是一条独立证据**，
+    带自己的 `[start_ms, end_ms]`。segment 里的判断只能通过 `evidence_ids`
+    指向它们 —— 这样"人能点开每个关键判断，看到对应视频与时间片"才落得下地。
+
+    ``review_state`` 承接 T16 的"人工修正一处口播识别"：
+    人工改过的证据标 `HUMAN_CORRECTED` 并留 `corrected_from`，
+    **不删原值** —— 修正过程本身就是证据。
+    """
+
+    __tablename__ = "evidence_items"
+    __table_args__ = (
+        Index("ix_evidence_items_ref_kind", "reference_id", "kind"),
+        Index("ix_evidence_items_ref_start", "reference_id", "start_ms"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    reference_id: Mapped[str] = mapped_column(String(36), index=True)
+    #: SPOKEN / ONSCREEN_TEXT / VISUAL / PRODUCT / TRANSITION / SCENE / METADATA
+    kind: Mapped[str] = mapped_column(String(24))
+    start_ms: Mapped[int] = mapped_column(Integer)
+    end_ms: Mapped[int] = mapped_column(Integer)
+    #: 契约 §3："必须引用存在媒体/文本产物"。空字符串等同未引用，写库前校验。
+    artifact_id: Mapped[str] = mapped_column(String(256))
+    text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: 产出者版本（模型/规则），如 "faster-whisper:small"
+    producer_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    #: AUTO / HUMAN_CONFIRMED / HUMAN_CORRECTED / REJECTED
+    review_state: Mapped[str] = mapped_column(String(24), default="AUTO", index=True)
+    #: 人工修正前的原值（只增不删）
+    corrected_from: Mapped[str | None] = mapped_column(Text, nullable=True)
+    corrected_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    corrected_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    note: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "reference_id": self.reference_id, "kind": self.kind,
+            "start_ms": self.start_ms, "end_ms": self.end_ms,
+            "artifact_id": self.artifact_id, "text": self.text,
+            "producer_version": self.producer_version,
+            "review_state": self.review_state,
+            "corrected_from": self.corrected_from,
+            "corrected_by": self.corrected_by,
+            "corrected_at": _iso(self.corrected_at),
+            "note": self.note, "created_at": _iso(self.created_at),
+        }
+
+
+class BreakdownVersion(Base):
+    """一条参考视频的一份拆解（**不可变**；契约 §3/§6）。
+
+    契约 §6 的字段全部落在这里：`duration_ms` / `status` / `transcript_status` /
+    `vision_status` / `segments` / `unresolved` / `input_hash` / `producer_versions`。
+
+    ``segments`` 每项形状（契约 §6 原文定义）::
+
+        {segment_id, start_ms, end_ms, spoken_text, onscreen_text,
+         visual_description, role, claimed_benefits,
+         evidence_ids, uncertainties}
+
+    ``unresolved`` 记"看不了/没看清"的部分（如遮挡片的链扣）。
+    契约 §6：**空证据只能作 hypothesis** —— 所以这类条目的 `evidence_ids` 为空、
+    内容进 `uncertainties`，聚合时**不计共性**。
+    """
+
+    __tablename__ = "breakdown_versions"
+    __table_args__ = (
+        # 契约 §3：unique(reference_id, input_hash)
+        UniqueConstraint("reference_id", "input_hash",
+                         name="uq_breakdown_versions_ref_input"),
+        Index("ix_breakdown_versions_ref_version", "reference_id", "version"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    reference_id: Mapped[str] = mapped_column(String(36), index=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    #: 输入版本号。**人工修订必须 +1**，否则唯一约束会把修订挡在门外（见模块头规则 2）
+    input_version: Mapped[int] = mapped_column(Integer, default=1)
+    input_hash: Mapped[str] = mapped_column(String(64))
+    model_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    prompt_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    #: 只增不改：RUNNING / DONE / FAILED / PARTIAL
+    status: Mapped[str] = mapped_column(String(24), default="DONE", index=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: 见 TRANSCRIPT_STATUSES：**NO_SPEECH 是成功，FAILED 才是失败**
+    transcript_status: Mapped[str] = mapped_column(String(24), default="SKIPPED")
+    transcript_error: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    vision_status: Mapped[str] = mapped_column(String(24), default="SKIPPED")
+    vision_error: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    segments: Mapped[list] = mapped_column(JSON, default=list)
+    unresolved: Mapped[list] = mapped_column(JSON, default=list)
+    evidence_ids: Mapped[list] = mapped_column(JSON, default=list)
+    producer_versions: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    #: 人工修订链：指向被修订的那一版（旧版**不删**）
+    revision_of: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    revision_reason: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "reference_id": self.reference_id,
+            "version": self.version, "input_version": self.input_version,
+            "input_hash": self.input_hash,
+            "model_version": self.model_version,
+            "prompt_version": self.prompt_version, "status": self.status,
+            "duration_ms": self.duration_ms,
+            "transcript_status": self.transcript_status,
+            "transcript_error": self.transcript_error,
+            "vision_status": self.vision_status, "vision_error": self.vision_error,
+            "segments": self.segments or [], "unresolved": self.unresolved or [],
+            "evidence_ids": self.evidence_ids or [],
+            "producer_versions": self.producer_versions,
+            "revision_of": self.revision_of,
+            "revision_reason": self.revision_reason,
+            "created_at": _iso(self.created_at),
+        }
+
+
+class TemplateFamily(Base):
+    """模板族（契约 §3）: **名称可改，不能作唯一内容键**。
+
+    内容唯一键是 `(category, mechanism, presentation)` 三元组 ——
+    同一个"内容表达问题/结构"只能有一个族，改名字不该产生第二个族。
+    """
+
+    __tablename__ = "template_families"
+    __table_args__ = (
+        UniqueConstraint("category", "mechanism", "presentation",
+                         name="uq_template_families_group"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    name: Mapped[str] = mapped_column(String(256))
+    category: Mapped[str] = mapped_column(String(128))
+    mechanism: Mapped[str] = mapped_column(String(128))
+    presentation: Mapped[str] = mapped_column(String(128))
+    note: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "name": self.name,
+            "category": self.category, "mechanism": self.mechanism,
+            "presentation": self.presentation, "note": self.note,
+            "created_at": _iso(self.created_at), "updated_at": _iso(self.updated_at),
+        }
+
+
+class TemplateVersion(Base):
+    """模板版本（契约 §3 §6）: **同组同输入 hash 幂等；版本不可变**。
+
+    ``status`` 由门槛判定写入（见 TEMPLATE_STATUSES / TEMPLATE_MIN_*）：
+    样本不足时只能 `OBSERVATION`，够门槛但人工在试用时 `TRIAL`，
+    只有同时满足"10 条独立视频 + 3 作者 + 单作者 ≤40%"才允许 `CANDIDATE`。
+    **调用方不得自选 status** —— 那是 P4 防自催眠的核心。
+
+    `sample_ids` / `breakdown_ids` / `limitations` / `feature_support` 都要落库：
+    关卡要求"人能点开模板里的每个关键判断，看到对应视频与时间片"，
+    所以样本与拆解必须能从这一行直接追回去。
+    """
+
+    __tablename__ = "template_versions"
+    __table_args__ = (
+        UniqueConstraint("family_id", "version", name="uq_template_versions_family_version"),
+        # 同组同输入 hash 幂等
+        UniqueConstraint("family_id", "sample_hash", name="uq_template_versions_sample_hash"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    family_id: Mapped[str] = mapped_column(String(36), index=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    group_key: Mapped[dict] = mapped_column(JSON, default=dict)
+    sample_ids: Mapped[list] = mapped_column(JSON, default=list)
+    breakdown_ids: Mapped[list] = mapped_column(JSON, default=list)
+    sample_hash: Mapped[str] = mapped_column(String(64))
+    rule_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    #: 门槛证据（unique_videos / authors / max_author_share / 判定理由）
+    evidence_summary: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    #: 每个特征的分母：{"feature":…, "support":…, "observable":…, "total":…}
+    feature_support: Mapped[list] = mapped_column(JSON, default=list)
+    limitations: Mapped[list] = mapped_column(JSON, default=list)
+    body: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    #: 由门槛判定写入，调用方不得自选（见类 docstring）
+    status: Mapped[str] = mapped_column(String(24), default="OBSERVATION", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "family_id": self.family_id, "version": self.version,
+            "group_key": self.group_key or {}, "sample_ids": self.sample_ids or [],
+            "breakdown_ids": self.breakdown_ids or [],
+            "sample_hash": self.sample_hash,
+            "rule_version": self.rule_version,
+            "evidence_summary": self.evidence_summary,
+            "feature_support": self.feature_support or [],
+            "limitations": self.limitations or [], "body": self.body,
+            "status": self.status, "created_at": _iso(self.created_at),
+        }
+
+
+class TemplateTransition(Base):
+    """模板版本的状态迁移记录（契约 §11 `POST /template-versions/{id}/transition`）。
+
+    **append-only**。契约规定这个端点要收 `target_state` / `reason` /
+    `expected_version` —— 其中 `reason` 若没有落点，就等于"要了但不用"：
+    业主填的理由在响应里回显一下随即消失，事后无法回答
+    "这个观察版是谁、凭什么、什么时候被改成试用版的"。
+
+    而"哪些是观察、哪些是推断"这条关卡要求，问的本来就是**判断的依据**；
+    状态从 `OBSERVATION` 走到 `TRIAL`/`ACTIVE`，正是判断链上最需要留痕的一跳。
+
+    ``expected_version`` 记的是**当时看到的版本号**（乐观锁），
+    不是"迁移后的版本" —— 这样并发改过才能事后看出来。
+    """
+
+    __tablename__ = "template_transitions"
+    __table_args__ = (
+        Index("ix_template_transitions_version", "version_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    version_id: Mapped[str] = mapped_column(String(36), index=True)
+    from_status: Mapped[str] = mapped_column(String(24))
+    to_status: Mapped[str] = mapped_column(String(24))
+    #: 发起人。**人工动作必须留名**（"人做的决定"才需要人负责）
+    person: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    #: 理由，必填（没有理由的迁移无法复盘）
+    reason: Mapped[str] = mapped_column(String(512))
+    #: 发起时看到的版本号（乐观锁依据）
+    expected_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "version_id": self.version_id,
+            "from_status": self.from_status, "to_status": self.to_status,
+            "person": self.person, "reason": self.reason,
+            "expected_version": self.expected_version,
+            "created_at": _iso(self.created_at),
+        }
