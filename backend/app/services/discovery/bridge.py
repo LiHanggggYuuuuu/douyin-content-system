@@ -44,6 +44,7 @@ import hashlib
 import json
 import os
 import shutil
+import socket
 import sqlite3
 import subprocess
 import tempfile
@@ -864,6 +865,47 @@ def profile_has_douyin_session(profile: str | os.PathLike[str] | None) -> bool |
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def profile_cdp_alive(
+    profile: str | os.PathLike[str] | None, *, timeout_s: float = 0.5
+) -> bool | None:
+    """固定配置目录里那个 Chrome 的**调试端口现在还能连上吗**。
+
+    为什么不能只看文件在不在（2026-10-02 实测）
+    -----------------------------------------
+    ``<profile>/DevToolsActivePort`` 是 **Chrome 自己写的**（第一行端口、第二行
+    browser id），浏览器被杀掉之后**这个文件会留在磁盘上**。于是"文件存在"这种
+    判据会**稳定地把一个已死的实例判成活的** —— 而这正是本项目最贵的那个故障
+    （浏览器被整棵换掉）在证据里长期隐形的成因之一。
+
+    实测现场：旧实例（``douyin-discovery``，端口 50201）已被换掉、进程树全换、
+    profile 的 ``exit_type`` 变成 ``Crashed``，而那个端口上已经是
+    ``os error 10061``（积极拒绝）；同时 ``~/.agent-browser/dcc-p3.target`` 与
+    profile 目录**都还在** —— 只看文件的话，一切"正常"。
+
+    返回 ``True`` / ``False`` / ``None``。``None`` = **读不到端口文件**
+    （没有 profile，或该 profile 从未被启动过）⇒ 这是"未知"，**不是"死了"**；
+    把未知写成 ``False`` 会造出假警报，写成 ``True`` 会造出假安心，两种都不许。
+    """
+    if not profile:
+        return None
+    try:
+        raw = (Path(profile) / "DevToolsActivePort").read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if not lines or not lines[0].isdigit():
+        return None
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout_s)
+        try:
+            sock.connect(("127.0.0.1", int(lines[0])))
+        except OSError:
+            # 积极拒绝 / 超时 / 半开，一律按"这个实例不可用"处理
+            return False
+    return True
+
+
 def _unwrap(result_entry: Any) -> Any:
     """取出 eval 的真实返回值。
 
@@ -1051,6 +1093,16 @@ class AgentBrowserBridge:
     #: ``--profile`` 把配置落在固定路径上，配合 ``restore`` 双保险：
     #: 登录一次就长期有效，不必每轮重扫。
     profile: str | None = None
+    #: 实例身份指纹的落盘目录。``None`` = ``~/.agent-browser``（与 agent-browser
+    #: 自己的会话文件同处）。测试用它覆盖到临时目录，免得污染真实用户目录。
+    #:
+    #: 为什么必须落盘：既有的稳定性指标（``browser_relaunches`` /
+    #: ``launch_hashes_seen``）**只在一次运行内有效**。两次运行之间没有任何一方把
+    #: "这个实例是谁"存下来，于是"上一轮跑完窗口还在、可以直接复用"这句结论
+    #: **没有任何判据支撑**（2026-10-02 实测：6 小时后实例已换，所有指标都看不出）。
+    instance_state_dir: str | None = None
+    #: 最近一次 :meth:`check_instance_continuity` 的结论（进证据用）。
+    instance_continuity: dict[str, Any] = field(default_factory=dict)
     timeout_s: int = 900
     is_fixture: bool = False
     #: 最近一次 batch 的原始 stdout（诊断用；不进证据）
@@ -1214,6 +1266,18 @@ class AgentBrowserBridge:
             plan["initialized"] = True
         else:
             plan["initialized"] = False
+        # ⚠️ **跨运行**的实例身份复核：在"读出上下文"之后、返回计划之前做。
+        # 结论既进 ``context_plan`` 也进生命周期事件 —— 少这一步，"上一轮跑完窗口
+        # 还在、可以直接复用"就只是一句话，在证据里没有任何判据（2026-10-02 缺口）。
+        # 注意这里**只记录、不抛异常、不改 action**：实例被换掉时窗口开出来是未登录
+        # 的，而这正是 ``--mode wait-check`` 要让业主登录的入口，拦下它就等于把
+        # 唯一的人工介入通道关掉。
+        continuity = self.check_instance_continuity()
+        plan["instance_continuity"] = {
+            "verdict": continuity["verdict"],
+            "needs_relogin": continuity["needs_relogin"],
+            "reasons": continuity["reasons"],
+        }
         self.context_plan = dict(plan)
         self._record_lifecycle("prepare-session", plan)
         return plan
@@ -1474,6 +1538,118 @@ class AgentBrowserBridge:
         out["browser_relaunches"] = self.browser_relaunches
         return out
 
+    def instance_fingerprint(self) -> dict[str, Any]:
+        """当前浏览器实例的**身份指纹**（脱敏、可落盘、可跨运行比对）。
+
+        为什么需要它：**"浏览器被整棵换掉"这件事在跨运行时是隐形的**。
+        :meth:`lifecycle_summary` 只能在**一次运行内**看 ``launch_hash`` 变没变；
+        两次运行之间没有任何一方把身份存下来。
+
+        2026-10-02 实测：14:29 的收尾记着「窗口与登录态仍在、可直接复用」；
+        20:29 复核，同一个 ``dcc-p3`` 会话（**守护进程 pid 都没变**）已被换成
+        一棵用空临时配置启动的新浏览器 —— 旧 profile 的调试端口拒连、
+        ``exit_type`` 变成 ``Crashed``、chrome 进程树 PID 全换。而既有指标
+        （``browser_relaunches`` / ``config_changed_midway`` / ``daemon_pid``）
+        **一个都没报异常**。少了这个指纹，"可以复用、不必重新登录"只能靠人记。
+
+        字段全部**脱敏**：不记完整 profile 路径（只记 12 位摘要）、不记 cookie 值、
+        业务 URL 只留主机名。
+        """
+        rt = self._session_runtime()
+        return {
+            "session": self.session,
+            "daemon_pid": rt.get("daemon_pid"),
+            "launch_hash": rt.get("launch_hash"),
+            "profile_digest": self.profile_digest(),
+            # 端口文件在磁盘上 ≠ 浏览器还在（见 :func:`profile_cdp_alive`）
+            "profile_cdp_alive": profile_cdp_alive(self.profile),
+            "profile_session_present": profile_has_douyin_session(self.profile),
+            "target_host": rt.get("target_host"),
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+
+    def _instance_state_path(self) -> Path:
+        base = (Path(self.instance_state_dir) if self.instance_state_dir
+                else Path.home() / ".agent-browser")
+        return base / f"{self.session}.dcc-instance.json"
+
+    def check_instance_continuity(self, *, persist: bool = True) -> dict[str, Any]:
+        """和**上一轮**的实例指纹比一比：还是那一个浏览器吗？登录态还在吗？
+
+        判定只认**能证伪的量**，并且刻意**不把 ``at`` 纳入比较** —— 时间戳每次都
+        变，拿它比会让结论恒为"变了"；恒真的判据查不出缺陷，恒假的判据只会训练人
+        忽略红色（这一点由 ``test_browser_instance_continuity.py`` 的负对照钉住）。
+
+        * ``first-seen``：没有上一轮指纹（第一次跑，或指纹文件被清掉）；
+        * ``same``：``launch_hash`` / ``profile_digest`` / ``daemon_pid`` 都一致；
+        * ``new-instance``：其中任一变了，``reasons`` 逐条列出**具体是哪一项**；
+        * ``unknown``：指纹文件在但读不出来（损坏/半截写入）。**不抛异常** ——
+          "取证辅助文件坏了"不该让整轮跑不动；但必须如实标成未知，不许默认成
+          "没变"（那会把一次真实的实例替换静默吞掉），也不许默认成"变了"。
+
+        ``needs_relogin`` 只在**换了实例、且当前 profile 里没有抖音登录态**时为
+        ``True``：那种情况下窗口开出来就是**未登录**的，后续任何取数失败都不该被
+        归因成风控/网络。⚠️ "换了一批进程树"与"要重新登录"是**两件事**：固定
+        profile 里的登录态能活过实例更替，所以换树不必然要重扫。
+        """
+        cur = self.instance_fingerprint()
+        path = self._instance_state_path()
+
+        prev: dict[str, Any] | None = None
+        broken = False
+        try:
+            if path.exists():
+                loaded = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(loaded, dict):
+                    prev = loaded
+                else:
+                    broken = True
+        except (OSError, ValueError):
+            broken = True
+
+        reasons: list[str] = []
+        if broken:
+            verdict = "unknown"
+            reasons.append("上一轮指纹文件读不出来（缺字段/损坏）—— 不是「没变」，是「不知道」")
+        elif prev is None:
+            verdict = "first-seen"
+            reasons.append("没有上一轮的实例指纹（首次记录）")
+        else:
+            for key, label in (
+                ("launch_hash", "launch_hash 变了（浏览器换了一棵进程树）"),
+                ("profile_digest", "profile 换了（登录态可能没被加载）"),
+                ("daemon_pid", "守护进程换了"),
+            ):
+                if prev.get(key) != cur.get(key):
+                    reasons.append(f"{label}：{prev.get(key)} → {cur.get(key)}")
+            if (prev.get("profile_cdp_alive") is True
+                    and cur.get("profile_cdp_alive") is False):
+                reasons.append("上一轮那个调试端口现在拒连（实例已不在）")
+            verdict = "same" if not reasons else "new-instance"
+            if verdict == "same":
+                reasons.append("与上一轮完全一致")
+
+        out: dict[str, Any] = {
+            "verdict": verdict,
+            "reasons": reasons,
+            "previous": prev,
+            "current": cur,
+            "needs_relogin": bool(
+                verdict == "new-instance"
+                and cur.get("profile_session_present") is not True
+            ),
+        }
+        self.instance_continuity = out
+        if persist:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(cur, ensure_ascii=False, indent=2),
+                                encoding="utf-8")
+            except OSError:
+                # 落盘失败不影响本轮结论（结论里已如实标注），也不该变成一次失败
+                pass
+        return out
+
     def _record_lifecycle(self, operation: str, detail: Mapping[str, Any]) -> None:
         """记一条**脱敏**的浏览器操作生命周期。
 
@@ -1520,6 +1696,13 @@ class AgentBrowserBridge:
             "browser_relaunched_midway": len(launches) > 1,
             "browser_relaunches": self.browser_relaunches,
             "operation_count": self.operation_seq,
+            # ⚠️ **跨运行**的结论。上面三个 seen/changed 都只覆盖**一次运行内**：
+            # ``launch_hashes_seen`` 来自本轮 batch 的结果，运行一结束就没人记得
+            # "这个实例是谁"了。2026-10-02 实测正是栽在这：跑完（14:29）一切正常，
+            # 6 小时后（20:29）实例已被换成一棵空配置的新浏览器，而所有既有指标
+            # 都没报异常 ⇒ 任何"可以复用、不必重新登录"的说法都必须以这里的
+            # ``verdict`` 为依据，不能靠上一轮的收尾观测。
+            "instance_continuity": self.instance_continuity,
         }
 
     # ------------------------------------------------------------ 凭证优先级
