@@ -180,11 +180,17 @@ def _multi_sample(sid: str, author: str,
                             segments=tuple(segments), evidence=tuple(evidence))
 
 
-def test_new_spec_is_wired_into_the_default_table():
+def test_new_specs_are_wired_into_the_default_table():
     """新特征必须真的进了默认表 —— 否则它只在自己的单测里成立，报告里根本看不见。"""
     assert T.FEATURE_BY_KEY["product_closeup_opening"].label == "开场前 3 秒出现商品特写"
+    assert T.FEATURE_BY_KEY["micro_detail"].label == "有超近距细节（可辨表面纹理/刻字）"
     keys = [f.key for f in T.FEATURE_SPECS]
     assert keys.count("product_closeup_opening") == 1        # 不许重名（重名会让报告错位）
+    assert keys.count("micro_detail") == 1
+    # ⚠️ 这里刻意**不写死条数**：写死就会在下次加特征时变成一条"忘了改"的坏断言
+    # （本项目已经栽过一次：UI 探针里写死的 `rows === 7` 在加「甲」时漏改）。
+    # 改成"条数 == 去重后的键数"，这条才等于"表里没有重键"。
+    assert len(T.FEATURE_SPECS) == len(set(keys))
 
 
 def test_opening_closeup_is_supported():
@@ -248,6 +254,142 @@ def test_removing_the_opening_window_would_make_it_a_copy_of_detail_shot(monkeyp
     after = T.evaluate_sample(s)
     assert after["product_closeup_opening"] == after["detail_shot"], \
         "注入后两者恒同 ⇒ 这条特征的判别力全部来自『位置』"
+
+
+# ==================================================================== 规格「乙」
+
+def _micro_battery() -> list[T.TemplateSample]:
+    """一组角色都不是 `DETAIL/MATERIAL` 的样本。
+
+    ⚠️ 为什么要在意角色：`detail_shot` = "角色 ∈ {DETAIL, MATERIAL} **或** 命中特写措辞"。
+    真实链路上 `assign_role` 产不出 `DETAIL/MATERIAL`（见 `template._is_detail_shot` 的实测说明），
+    但单测里角色是我自己造的 —— 若电池里混进一个 `DETAIL` 段，
+    "注入后两特征恒同"就会被角色那半句破坏，红得莫名其妙。这里统一避开 `DETAIL/MATERIAL`。
+    """
+    return [
+        # 纯商品微距（规则：支持）
+        _multi_sample("b1", "a", [(38000, "吊坠正面布满密集凸起的颗粒状纹理", "PRODUCT_DISPLAY")]),
+        # C3 形态：人 + 商品摆件 + 纹理 ⇒ 按 §2.2 的 S5 口径是**不可观察**（C3 在 §2.3 里就是 ❌不可观察）
+        _multi_sample("b2", "a", [
+            (8000, "一位黑发女性坐在白色桌前，桌上放有一条银色链式项链，表面有细密珠状纹理",
+             "PRODUCT_DISPLAY")]),
+        # 中景特写词、但没贴到表面 ⇒ 同样不可观察（这条片子没有"能看清表面"的那一镜）
+        _multi_sample("b3", "a", [(0, "项链链节与扣头清晰可见", "HOOK")]),
+        # 无画面观测（遮挡片形态）
+        _sample("b4", "a", with_evidence=False),
+    ]
+
+
+def test_micro_detail_supported_on_a_product_only_macro_shot():
+    """规格「乙」：纯商品微距镜（画面里没有人、看得清表面）⇒ 可观察 + 支持。"""
+    s = _multi_sample("s5", "a", [
+        (38000, "银色金属圆盘吊坠悬挂在链式项链上，吊坠正面布满密集凸起的颗粒状纹理",
+         "PRODUCT_DISPLAY")])
+    assert T.evaluate_sample(s)["micro_detail"] == (True, True)
+
+
+def test_micro_detail_person_frame_is_unobservable_not_a_false_positive():
+    """⭐ C3 形态：画面主体是人、商品只是摆件 ⇒ **不可观察**（§2.3 里 C3 的「乙」正是 ❌不可观察）。
+
+    这条同时钉住与 `detail_shot` 的**差异侧**：同一段上两条特征必须给出不同判定，
+    否则「乙」就只是 `detail_shot` 的副本（加了等于没加）。
+
+    ⚠️ 注意这里不是"可观察但不支持"：§2.2 把「乙」的可观察性绑在 **S5 在不在**上，
+    而 S5 是"镜头极近、扫过吊坠表面"——没有这一镜，就是**看不清**，不占分母。
+    """
+    s = _multi_sample("c3", "a", [
+        (8000, "一位黑发女性身穿米白色针织毛衣，坐在白色桌前；桌上放有一条银色链式项链，"
+               "表面有细密珠状纹理", "PRODUCT_DISPLAY")])
+    row = T.evaluate_sample(s)
+    assert row["micro_detail"] == (False, False)
+    assert row["detail_shot"] == (True, True), "两者必须不同 —— 否则「乙」是 detail_shot 的副本"
+
+
+def test_micro_detail_only_reads_the_picture_not_the_claim():
+    """口播/屏上文字说"能看清纹理"是**主张**，不是"真的拍了微距" ⇒ 不可观察。
+
+    观测与主张的界线是 T18 的另一面：把口播当画面证据，等于让创作者自己给自己打分。
+    """
+    s = _sample("claim", "a", visual="模特戴着项链站在门口",
+                onscreen="表面纹理清晰可见", spoken="凑近看能看清表面纹理")
+    assert T.evaluate_sample(s)["micro_detail"] == (False, False)
+
+
+def test_micro_detail_blind_spot_is_unobservable_not_unsupported():
+    """没有画面观测（遮挡 / 没拆出画面）⇒ 不可观察、**不占分母**，不是"不支持"。"""
+    assert T.evaluate_sample(_sample("blind", "a", with_evidence=False))["micro_detail"] \
+        == (False, False)
+
+
+def test_micro_detail_never_reports_observable_but_unsupported():
+    """「乙」的结构形状：**永不**返回 `(True, False)`（见 `_feat_micro_detail` 第 3 条）。
+
+    这不是造型洁癖，而是一条会被误读的事实的落点：它意味着「乙」的支持率
+    **结构性恒为 100%**，判别力全部落在**覆盖率**上 —— T17 说的
+    "支持率 100% 但覆盖仅 50% ⇒ 不能列强特征"就是这么来的。
+    哪天有人把可观察性改成"有画面即可观察"，本用例会红。
+    """
+    cases = _micro_battery() + [_multi_sample("wear", "a", [(0, "模特戴着项链走动", "WEAR")])]
+    for s in cases:
+        obs, sup = T.evaluate_sample(s)["micro_detail"]
+        assert not (obs and not sup), f"{s.sample_id}: 出现了『可观察但不支持』"
+
+
+def test_widening_micro_words_alone_is_not_enough(monkeypatch):
+    """只放宽词表、仍保留人物排除 ⇒ 人+商品那条依然不算「乙」。"""
+    s = _micro_battery()[1]
+    monkeypatch.setattr(T, "MICRO_WORDS", T.DETAIL_WORDS)
+    row = T.evaluate_sample(s)
+    assert row["detail_shot"] == (True, True)
+    assert row["micro_detail"] == (False, False)
+
+
+def test_removing_person_exclusion_alone_is_not_enough(monkeypatch):
+    """只取消人物排除、仍用窄词表 ⇒ 中景的"链节/扣头"不该被算成"超近微距"。"""
+    s = _micro_battery()[2]
+    monkeypatch.setattr(T, "_PERSON_WORDS", ())
+    row = T.evaluate_sample(s)
+    assert row["detail_shot"] == (True, True)
+    assert row["micro_detail"] == (False, False)
+
+
+def test_micro_detail_observability_differs_from_detail_shot():
+    """⭐ 第三处分野（**注入实验才揪出来的**）：可观察性口径不同。
+
+    这与词表、人物两条无关 —— 一段画面里只要**没有任何**特写类措辞：
+    `detail_shot` 仍因"这条片子有画面"记**可观察（不支持）**，而「乙」记**不可观察**。
+    真实素材上的实例就是 `C2`（有画面、没有特写段）：把前两条条件都摘掉后，
+    两条特征在 10 条夹具上**仍差这一条**。
+    """
+    s = _multi_sample("wide-only", "a", [(0, "银色项链平放在浅色亚麻布上", "PRODUCT_DISPLAY")])
+    row = T.evaluate_sample(s)
+    assert row["detail_shot"] == (True, False)
+    assert row["micro_detail"] == (False, False)
+
+
+def test_dropping_both_micro_conditions_makes_it_a_copy_of_detail_shot(monkeypatch):
+    """⭐ 反向对照：把①②两条区分条件**一起**摘掉 ⇒ 「乙」必须退化成 `detail_shot` 的副本。
+
+    判别力来自**合取**：词表收窄 **且** 排除人物在场。缺任何一条它都还与 `detail_shot` 不同
+    （上面两条用例各自钉住这一点）；两条全摘掉就必须**恒同** ——
+    否则说明还有差异没写进文档，那这条特征的"为什么与邻居不同"就说不清了。
+
+    ⚠️ 适用域：本用例的电池里**每个样本都满足"有画面就必有特写措辞"**，
+    也就是第三处分野（可观察性口径）在这个域里不产生差异。
+    真实素材上它会产生差异（C2）—— 那条由
+    `test_micro_detail_observability_differs_from_detail_shot` 单独钉住。
+    把这条域的边界写出来，是因为"注入后恒同"这句话**有前提**，
+    不写清楚就会在下一个人手里被当成普遍成立的结论。
+    """
+    battery = _micro_battery()
+    before = [T.evaluate_sample(s) for s in battery]
+    assert any(r["micro_detail"] != r["detail_shot"] for r in before), "原样下两者必须不同"
+
+    monkeypatch.setattr(T, "MICRO_WORDS", T.DETAIL_WORDS)
+    monkeypatch.setattr(T, "_PERSON_WORDS", ())
+    after = [T.evaluate_sample(s) for s in battery]
+    assert all(r["micro_detail"] == r["detail_shot"] for r in after), \
+        "两条条件都摘掉后仍与 detail_shot 不同 ⇒ 还有第三条差异没被说明"
 
 
 def test_grouping_is_by_content_key_not_by_name():

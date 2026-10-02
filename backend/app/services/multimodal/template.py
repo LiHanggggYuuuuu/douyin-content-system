@@ -40,7 +40,15 @@ from .contracts import Evidence, FeatureStats, Issue, Segment, TemplateGate
 #: （`product_closeup_opening`）。这是**特征定义变了**、不是 bugfix ——
 #: 同一个 `sample_hash` 在 v1 下算 7 条特征、在 v2 下算 8 条；
 #: 不抬号就会让两份构成不同的模板共用 `p4-template-v1` 这个名字。
-RULE_VERSION = "p4-template-v2"
+#:
+#: v2 → v3（2026-10-02）：把验收规格里的「乙」（**超近微距，能看清表面刻字/纹理**）落成
+#: 第 9 条（`micro_detail`）。同理 —— v2 算 8 条、v3 算 9 条，
+#: 而且 v3 的「乙」与 v2 的「有细节特写镜」在真实素材上判定**不同**（5/10 vs 9/10），
+#: 所以这不是"给已有特征换个名字"，是又一条独立判据。
+#:
+#: 抬号的历史用途：报告里"这一版是用哪套判据算的"必须能一眼对上，
+#: 否则同一份 `sample_hash` 今天算 9 条、明天算 8 条而名字不变，账就烂了。
+RULE_VERSION = "p4-template-v3"
 
 #: 所需的证据种类分组（决定"这条特征可不可观察"）。
 TEXT_KINDS = ("SPOKEN", "ONSCREEN_TEXT")
@@ -58,6 +66,28 @@ DETAIL_WORDS: tuple[str, ...] = (
 #: 规格「甲」的时间窗：**开场前 3 秒**（验收矩阵里"前 3 秒出现商品特写"的口径）。
 #: 边界取**开区间**（``start_ms < OPENING_WINDOW_MS``）—— "第 3000ms 那一刻"属于下一段。
 OPENING_WINDOW_MS = 3000
+
+#: 规格「乙 = 超近微距（能看清表面刻字/纹理）」的措辞。
+#: **只收"贴到能看清表面"级别的词** —— 这是它与 `detail_shot` 的 `DETAIL_WORDS` 的第一处分野，
+#: 后者连"细节 / 链节 / 扣头"这类中景词也收。
+#: ⚠️ 后四个词（微距/超近/极近/刻字/铭刻）是**规格自己的用词**，但在本批 10 条夹具上
+#: VLM 一次都没用过（0/5）；实测唯一有区分力的是"纹理"。留着它们是因为
+#: 判据该按规格写、不该按某个模型的措辞习惯剪裁 —— 换个模型/换批素材它们就会用上。
+MICRO_WORDS: tuple[str, ...] = ("纹理", "微距", "超近", "极近", "刻字", "铭刻")
+
+#: 规格「乙」的第二处分野：**画面主体是人**时不算"商品超近微距"。
+#:
+#: 依据是规格自己的镜次分工：`S5`（乙的判据来源）写的是"镜头极近，缓慢扫过吊坠表面"，
+#: 是**纯商品镜**；真人出镜的 `S1b/S3/S7` 在规格里分别归「甲」和「丙」，不归「乙」。
+#:
+#: 实测（10 条常规夹具）：VLM 唯一用到的乙类措辞是"纹理"，5 条 S5 在场片全写
+#: "吊坠正面布满…纹理"（画面里没有人）；唯一误报是 `C3`——
+#: "一位黑发女性…桌上放有一条银色链式项链，表面有细密珠状纹理"（主体是人、商品只是摆件）。
+#: 不排人物 ⇒ 可观察 6/10；排掉 ⇒ 5/10，正好等于 §2.3 的期望。
+#:
+#: ⚠️ 这条是**用措辞近似"画面主体"**：它依赖 VLM"人物在场就会写女性/模特"的习惯。
+#: 在本批夹具上它是被实测校准过的；**换一批真实素材必须重新验证这条辅助条件**。
+_PERSON_WORDS: tuple[str, ...] = ("女性", "男子", "男人", "人物", "模特", "她", "他")
 
 
 # ==================================================================== 样本视图
@@ -155,6 +185,15 @@ def _is_detail_shot(seg: Segment) -> bool:
     抽出来是给两条特征共用：`detail_shot`（整条片里**有没有**）与
     `product_closeup_opening`（有没有**放在开场 3 秒里**）。
     两者共用同一条镜别判据、只差一个位置条件 —— 这样"区别"才是可解释的。
+
+    ⚠️ **实测**：在真实链路上，本函数实际上**只由措辞那半句驱动**。
+    `contracts.SEGMENT_ROLES` 有 9 个角色，但唯一生产者 `contracts.assign_role`
+    只可能返回 `CTA / HOOK / PRODUCT_DISPLAY / CLOSING / UNKNOWN` ——
+    `DETAIL` 与 `MATERIAL` 一个都产不出来（10 条常规夹具实测角色分布：
+    `HOOK 10 / PRODUCT_DISPLAY 78 / UNKNOWN 25`）。
+    角色那半句留着是**为上游角色判定升级后自动生效**，不是当前的判别力所在；
+    写报告时不要说成"靠镜别角色判出来的"。同一条也适用于 `_feat_wear_demo` 里的
+    `seg.role == "WEAR"`。
     """
     return seg.role in ("DETAIL", "MATERIAL") or any(
         w in seg.visual_description for w in DETAIL_WORDS)
@@ -197,6 +236,55 @@ def _feat_product_closeup_opening(s: TemplateSample) -> tuple[bool, bool]:
         if _is_detail_shot(seg):
             return True, True
     return True, False
+
+
+def _feat_micro_detail(s: TemplateSample) -> tuple[bool, bool]:
+    """规格「乙」：有**超近距**细节镜（能看清表面刻字/纹理），且画面主体是商品而非人。
+
+    与 `detail_shot` 的关系（这两条最容易被当成同一条，其实差在**三处**）：
+    `detail_shot` 问"整条片里**有没有**细节/特写镜"（收"细节 / 链节 / 扣头"这类中景词）；
+    这条问"有没有**贴到能看清表面**的镜"。三处分野：
+
+    ① **词表窄**：只认 `MICRO_WORDS`（纹理/微距/超近/极近/刻字/铭刻），不认"细节/链节/扣头"；
+    ② **排除人物在场**：那一镜必须是在拍商品（`_PERSON_WORDS`）；
+    ③ **可观察性口径不同**：`detail_shot` 是"有画面即可观察"，这条是"**有没有那一镜**"。
+    ③ 是注入实验里才被揪出来的 —— 把 ①② 都摘掉后，两者在 10 条夹具上**仍差 1 条**
+    （C2：有画面但没有一个段命中特写词 ⇒ `detail_shot` 记"可观察不支持"，
+    这条记"不可观察"）。所以"摘掉区分条件就恒同"的反向对照，
+    只在 ③ 不产生差异的样本域里成立（单测的电池正是这种域，见
+    `test_dropping_both_micro_conditions_makes_it_a_copy_of_detail_shot`）。
+
+    在 10 条常规夹具上两者判定**不同**（基线：这条 5 可观察/5 支持，`detail_shot` 10 可观察/
+    9 支持，逐条比下去有 **5 条片子**给出不同判定）。两个注入实测：
+    只摘 ② ⇒ 6 可观察（C3 被误报）；把词表放宽成 `detail_shot` 的 ⇒ 9 可观察，
+    且"与 `detail_shot` 判定不同的片子"从 5 条缩到 1 条（几乎成了副本）。
+    所以这不是"给 detail_shot 换个名字"。
+
+    ⚠️ 四件容易写错的事：
+
+    1. **只看画面观测**（`visual_description`）。口播或屏上文字说"能看清表面纹理"是**主张**，
+       不是"真的拍了微距"—— 拿它当证据就是把主张当观测（T18 的另一面）。
+    2. **可观察性的口径与 `product_closeup_opening` 不同，别照抄。**
+       规格 §2.2 给「乙」写的规则是"**S5 在不在**：有 = 可观察；跳过 S5 = **不可观察**" ——
+       这问的是"**这条片子有没有拍到那一镜**"，不是"有没有画面"。
+       一条全是中景/人像的片子，对"表面刻字/纹理"这个提问就是**不可观察**
+       （不是"拍到了但没拍清"）。实测：10 条夹具上按此口径得 **5 可观察 / 5 支持**，
+       与 §2.3、T17 的准备数逐条对上；若照抄"有画面即可观察"的写法会得 10/10，
+       把那 5 条**根本没拍微距**的片子错记成"拍了但不支持"。
+    3. ⚠️ 因此**本特征不返回 `(True, False)`**：规格 §2.3 对「乙」只给二态
+       （可观察 / 不可观察），"能看清表面"这件事与"有没有那一镜"在规格里是同一件事。
+       直接后果：它的**支持率在结构上恒为 100%**，判别力全部落在**覆盖率**上 ——
+       这正是 T17 拿它演示"覆盖率门槛不可省"的原因（覆盖 50% < 门槛 70% ⇒ 弱特征）。
+       写报告时不要说成"乙的支持率恰好 100%"，那会把它说成一个统计数据。
+    4. **"画面主体是人"这一条不能省**，但它**只是近似**（见 `_PERSON_WORDS` 的说明）：
+       省掉它，把项链当摆件摆在人面前的中景也会被算成"拍到超近微距"
+       （10 条夹具上 6/10 ← 5/10，多出来的那条正是 C3）。
+    """
+    for seg in s.segments_with(_VISUAL_KINDS):
+        desc = seg.visual_description
+        if any(w in desc for w in MICRO_WORDS) and not any(p in desc for p in _PERSON_WORDS):
+            return True, True
+    return False, False
 
 
 def _feat_product_visible(s: TemplateSample) -> tuple[bool, bool]:
@@ -247,6 +335,10 @@ FEATURE_SPECS: tuple[FeatureSpec, ...] = (
     FeatureSpec("product_closeup_opening", "开场前 3 秒出现商品特写", _VISUAL_KINDS,
                 _feat_product_closeup_opening,
                 "首段起于 3000ms 内且镜别为特写（与 detail_shot 只差**位置**，不是它的副本）"),
+    FeatureSpec("micro_detail", "有超近距细节（可辨表面纹理/刻字）", _VISUAL_KINDS,
+                _feat_micro_detail,
+                "与 detail_shot 的三处分野：词表窄 + 排除人物在场 + 可观察性口径"
+                "（『有没有那一镜』，§2.2 的 S5 口径）⇒ 故不返回 (True, False)"),
     FeatureSpec("product_visible", "画面里明确出现商品", _VISUAL_KINDS, _feat_product_visible,
                 "存在 PRODUCT 证据"),
     FeatureSpec("material_claim", "口播点名材质", _SPOKEN_KINDS, _feat_material_claim,
