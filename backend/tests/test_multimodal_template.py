@@ -163,6 +163,93 @@ def test_occlusion_like_unobservable_feature_is_not_counted_as_unsupported():
     assert T.evaluate_sample(s)["detail_shot"] == (False, False)
 
 
+# ==================================================================== 规格「甲」
+
+def _multi_sample(sid: str, author: str,
+                  segs: list[tuple[int, str, str]]) -> T.TemplateSample:
+    """多段样本：`segs` = `[(start_ms, 画面描述, 角色), …]`，每段各带一条 VISUAL 证据。"""
+    evidence, segments = [], []
+    for i, (start, visual, role) in enumerate(segs, start=1):
+        eid = f"{sid}-vis{i}"
+        evidence.append(_ev(eid, "VISUAL", visual, start=start, end=start + 1000))
+        segments.append(C.Segment(segment_id=f"{sid}-s{i}", start_ms=start,
+                                  end_ms=start + 1000, spoken_text="", onscreen_text="",
+                                  visual_description=visual, role=role,
+                                  evidence_ids=(eid,)))
+    return T.TemplateSample(sample_id=sid, author_id=author, breakdown_id=f"bd-{sid}",
+                            segments=tuple(segments), evidence=tuple(evidence))
+
+
+def test_new_spec_is_wired_into_the_default_table():
+    """新特征必须真的进了默认表 —— 否则它只在自己的单测里成立，报告里根本看不见。"""
+    assert T.FEATURE_BY_KEY["product_closeup_opening"].label == "开场前 3 秒出现商品特写"
+    keys = [f.key for f in T.FEATURE_SPECS]
+    assert keys.count("product_closeup_opening") == 1        # 不许重名（重名会让报告错位）
+
+
+def test_opening_closeup_is_supported():
+    """规格「甲」：首段（起点 0）就是特写 ⇒ 支持。"""
+    s = _multi_sample("jia", "a", [(0, "银色项链链节特写", "HOOK")])
+    assert T.evaluate_sample(s)["product_closeup_opening"] == (True, True)
+
+
+def test_closeup_at_the_end_is_detail_shot_but_NOT_opening_closeup():
+    """⭐ 这条特征存在的**全部理由**：特写放在片尾 ⇒ `detail_shot` 支持、它不支持。
+
+    若这条不成立，新特征就只是 `detail_shot` 的副本 —— 加了等于没加。
+    """
+    s = _multi_sample("late", "a", [
+        (0, "模特戴着银色项链在街头走动", "WEAR"),
+        (30000, "链节与扣头特写", "DETAIL"),
+    ])
+    row = T.evaluate_sample(s)
+    assert row["detail_shot"] == (True, True)
+    assert row["product_closeup_opening"] == (True, False)
+
+
+def test_opening_window_boundary_is_exclusive_at_3000ms():
+    """窗口是 ``start_ms < 3000``：2999 算开场、3000 **不算**（开区间）。"""
+    assert T.evaluate_sample(
+        _multi_sample("w2999", "a", [(2999, "项链特写", "DETAIL")])
+    )["product_closeup_opening"] == (True, True)
+    # 唯一的画面段从 3000ms 起 ⇒ 窗口内没有**被观测到的**画面 ⇒ 不可观察（不是"不支持"）
+    assert T.evaluate_sample(
+        _multi_sample("w3000", "a", [(3000, "项链特写", "DETAIL")])
+    )["product_closeup_opening"] == (False, False)
+
+
+def test_opening_blind_spot_is_unobservable_not_unsupported():
+    """前 3 秒没有画面观测（遮挡 / 没拆开头）⇒ 不可观察、**不占分母**。"""
+    s = _sample("blind", "a", with_evidence=False)
+    assert T.evaluate_sample(s)["product_closeup_opening"] == (False, False)
+
+
+def test_opening_without_closeup_is_observable_but_unsupported():
+    """开场有画面、但只是远景/上身 ⇒ **可观察、不支持**（要占分母）。"""
+    s = _multi_sample("wide", "a", [(0, "模特戴着项链站在门口", "WEAR")])
+    assert T.evaluate_sample(s)["product_closeup_opening"] == (True, False)
+
+
+def test_removing_the_opening_window_would_make_it_a_copy_of_detail_shot(monkeypatch):
+    """⭐ 反向对照（照 `e2e-injection-discipline`）：**不写位置条件，这条特征就白加**。
+
+    先证"原样下两条特征**不同**"，再把时间窗放大到覆盖全片，证"注入后两条**恒同**"。
+    差异全部由 `start_ms` 这一个条件产生 —— 这就是它的判别力所在。
+    （若有人把 `start_ms` 那半句删掉，本用例会红，而其他用例可能照样绿。）
+    """
+    s = _multi_sample("late2", "a", [
+        (0, "模特戴着项链走动", "WEAR"),
+        (30000, "扣头特写", "DETAIL"),
+    ])
+    before = T.evaluate_sample(s)
+    assert before["product_closeup_opening"] != before["detail_shot"], "原样下两者必须不同"
+
+    monkeypatch.setattr(T, "OPENING_WINDOW_MS", 10 ** 9)   # 去掉时间窗
+    after = T.evaluate_sample(s)
+    assert after["product_closeup_opening"] == after["detail_shot"], \
+        "注入后两者恒同 ⇒ 这条特征的判别力全部来自『位置』"
+
+
 def test_grouping_is_by_content_key_not_by_name():
     """先按内容结构分组：同组同一族，不同组分开聚合。"""
     a = _sample("a1", "u1")

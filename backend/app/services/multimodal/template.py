@@ -35,7 +35,12 @@ from .contracts import Evidence, FeatureStats, Issue, Segment, TemplateGate
 
 #: 规则版本。**改特征定义/判据必须抬这个号** —— 它进 `template_versions.rule_version`，
 #: 否则"同一份样本同一份模板"会把两套判据混成一份。
-RULE_VERSION = "p4-template-v1"
+#:
+#: v1 → v2（2026-10-02）：把验收规格里的「甲」（**前 3 秒出现商品特写**）落成第 8 条结构特征
+#: （`product_closeup_opening`）。这是**特征定义变了**、不是 bugfix ——
+#: 同一个 `sample_hash` 在 v1 下算 7 条特征、在 v2 下算 8 条；
+#: 不抬号就会让两份构成不同的模板共用 `p4-template-v1` 这个名字。
+RULE_VERSION = "p4-template-v2"
 
 #: 所需的证据种类分组（决定"这条特征可不可观察"）。
 TEXT_KINDS = ("SPOKEN", "ONSCREEN_TEXT")
@@ -50,6 +55,9 @@ WEAR_WORDS: tuple[str, ...] = (
 DETAIL_WORDS: tuple[str, ...] = (
     "特写", "近景", "微距", "细节", "链节", "扣头", "局部", "放大", "纹理",
 )
+#: 规格「甲」的时间窗：**开场前 3 秒**（验收矩阵里"前 3 秒出现商品特写"的口径）。
+#: 边界取**开区间**（``start_ms < OPENING_WINDOW_MS``）—— "第 3000ms 那一刻"属于下一段。
+OPENING_WINDOW_MS = 3000
 
 
 # ==================================================================== 样本视图
@@ -141,13 +149,52 @@ def _feat_wear_demo(s: TemplateSample) -> tuple[bool, bool]:
     return True, False
 
 
+def _is_detail_shot(seg: Segment) -> bool:
+    """这一段是不是"细节/特写"镜（角色判定与措辞判定取或）。
+
+    抽出来是给两条特征共用：`detail_shot`（整条片里**有没有**）与
+    `product_closeup_opening`（有没有**放在开场 3 秒里**）。
+    两者共用同一条镜别判据、只差一个位置条件 —— 这样"区别"才是可解释的。
+    """
+    return seg.role in ("DETAIL", "MATERIAL") or any(
+        w in seg.visual_description for w in DETAIL_WORDS)
+
+
 def _feat_detail_shot(s: TemplateSample) -> tuple[bool, bool]:
     obs = s.has_any(_VISUAL_KINDS)
     if not obs:
         return False, False
     for seg in s.segments_with(_VISUAL_KINDS):
-        if seg.role in ("DETAIL", "MATERIAL") or any(
-                w in seg.visual_description for w in DETAIL_WORDS):
+        if _is_detail_shot(seg):
+            return True, True
+    return True, False
+
+
+def _feat_product_closeup_opening(s: TemplateSample) -> tuple[bool, bool]:
+    """规格「甲」：**开场前 3 秒内**出现商品特写。
+
+    与 `detail_shot` 的唯一区别、也是这条特征存在的全部理由：
+    `detail_shot` 问"整条片里有没有特写"，这条问"**特写是不是被放在开头**"。
+    同一条片子完全可以 `detail_shot=True` 而这条不成立 ——
+    把特写放在 30 秒处的片子，与开场 3 秒即给特写的片子，是两种不同的内容结构。
+
+    ⚠️ 两件容易写错的事：
+
+    1. **不许拿 `product_present` 顶替**。视觉观测里的 `product_present` 问的是
+       "商品在不在画面里"，**不是**"是不是特写"。直接拿它当「甲」等于把规格改成
+       实现碰巧提供的样子（本项目明令禁止）。特写是**镜别**问题，只能用镜别措辞判。
+    2. **可观察性绑在"窗口内真的有被观测到的画面段"上**，不是绑在"整条片有画面"上。
+       前 3 秒压根没拆出画面观测时，"开场有没有特写"就是**看不清**（遮挡片正是这种形态），
+       按契约记不可观察、**不占分母**。若反过来把"整条片有画面"当可观察，
+       每来一条没拆开头的片子都会往分母里塞一个"不支持"，支持率被被动压低 ——
+       这正是模块开头"看不清不是没做"那条铁律的同一个坑。
+    """
+    window = [seg for seg in s.segments_with(_VISUAL_KINDS)
+              if seg.start_ms < OPENING_WINDOW_MS]
+    if not window:
+        return False, False
+    for seg in window:
+        if _is_detail_shot(seg):
             return True, True
     return True, False
 
@@ -197,6 +244,9 @@ FEATURE_SPECS: tuple[FeatureSpec, ...] = (
                 "画面描述或角色命中佩戴"),
     FeatureSpec("detail_shot", "有细节特写镜", _VISUAL_KINDS, _feat_detail_shot,
                 "特写/近景/链节/扣头等"),
+    FeatureSpec("product_closeup_opening", "开场前 3 秒出现商品特写", _VISUAL_KINDS,
+                _feat_product_closeup_opening,
+                "首段起于 3000ms 内且镜别为特写（与 detail_shot 只差**位置**，不是它的副本）"),
     FeatureSpec("product_visible", "画面里明确出现商品", _VISUAL_KINDS, _feat_product_visible,
                 "存在 PRODUCT 证据"),
     FeatureSpec("material_claim", "口播点名材质", _SPOKEN_KINDS, _feat_material_claim,
