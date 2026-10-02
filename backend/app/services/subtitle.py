@@ -10,23 +10,66 @@ from .. import config
 _WHISPER_MODEL = "small"  # 中文口播 small 足够（速度/准确率平衡）
 
 _model = None
+_device_used: str | None = None
 _model_lock = threading.Lock()
 
 
+def _warmup(model, device: str) -> None:
+    """**真的跑一次 encode**，把"实例化成功但一用就炸"的库问题当场暴露。
+
+    ⚠️ 2026-10-02 实测根因：``WhisperModel(…, device="cuda")`` 在缺 ``cublas64_12.dll``
+    的机器上**能成功实例化**，直到第一次 ``encode`` 才抛
+    ``RuntimeError: Library cublas64_12.dll is not found or cannot be loaded``。
+    于是"降级到 CPU"的分支永远不会被走到，而报错发生在转写中途。
+
+    更隐蔽的是：**VAD 过滤后没有语音段时根本不会 encode**（实测无声片转写仅 0.2s），
+    所以"转写器坏了"在**无声片上会伪装成"没人声、转写成功"**。
+    这里用一段 1 秒静音 + ``vad_filter=False`` 强制走一次 encode，
+    让不可用的后端在**加载阶段**就露出来。
+    """
+    import numpy as np
+
+    silence = np.zeros(16000, dtype="float32")   # 1s @ 16kHz
+    segments, _info = model.transcribe(silence, language="zh", vad_filter=False)
+    for _ in segments:                            # generator：必须消费才会真的 encode
+        pass
+
+
 def _get_model():
-    """模块级单例：WhisperModel 只加载一次（含 CUDA→CPU 降级），避免每次转写重复初始化。"""
-    global _model
+    """模块级单例：WhisperModel 只加载一次，**并验证它真的能用**。
+
+    加载顺序仍然优先 CUDA，但每一档都必须通过 ``_warmup`` 才算可用；
+    全部失败才抛 ``TranscribeUnavailable``（而不是返回一个"看着能跑"的坏模型）。
+    """
+    global _model, _device_used
     if _model is not None:
         return _model
     with _model_lock:
         if _model is not None:
             return _model
         from faster_whisper import WhisperModel
-        try:
-            _model = WhisperModel(_WHISPER_MODEL, device="cuda", compute_type="float16")
-        except Exception:
-            _model = WhisperModel(_WHISPER_MODEL, device="cpu", compute_type="int8")
-        return _model
+
+        errors: list[str] = []
+        for device, compute in (("cuda", "float16"), ("cpu", "int8")):
+            try:
+                candidate = WhisperModel(_WHISPER_MODEL, device=device,
+                                         compute_type=compute)
+                _warmup(candidate, device)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{device}: {type(exc).__name__}: {exc}")
+                continue
+            _model, _device_used = candidate, device
+            return _model
+        raise RuntimeError("Whisper 模型不可用：" + " | ".join(errors))
+
+
+def model_device() -> str | None:
+    """当前实际使用的推理设备（``cuda`` / ``cpu``）；未加载时为 ``None``。
+
+    存在的理由：证据里必须能看出"这次转写是靠哪个后端完成的"——
+    否则"无声"与"转写器坏了"在报告里长得一样。
+    """
+    return _device_used
 
 
 def transcribe(video_path: str, language: str = "zh") -> list[dict]:
@@ -45,6 +88,44 @@ def transcribe(video_path: str, language: str = "zh") -> list[dict]:
         return out
     except Exception:
         return []
+
+
+class TranscribeUnavailable(RuntimeError):
+    """转写器不可用（模型加载失败 / 解码失败 / 依赖缺失）。
+
+    ⚠️ **为什么需要它**：``transcribe()`` 为了方便成片链路"失败不阻塞"，
+    把任何异常都吞成空列表。于是"转写器炸了"与"这段音频里没人说话"
+    对外表现**一模一样**（都是空列表）。
+    成片链路接受这个含糊，但 **P4 的 T16 明确要求两者分开**
+    （追踪矩阵原文："ASR 错误不能吞掉变空数组后宣布完整成功"）——
+    所以这里保留一个**不吞异常**的变体给 P4 用。
+    """
+
+
+def transcribe_strict(video_path: str, language: str = "zh") -> list[dict]:
+    """同 ``transcribe``，但**不吞异常**：转写器不可用时抛 ``TranscribeUnavailable``。
+
+    返回空列表**只**代表"这段音频里没有可用语音段"，而不是"出错了"。
+    """
+    try:
+        model = _get_model()
+    except Exception as exc:  # 模型加载失败：依赖缺失 / 缓存缺失 / 显存不足
+        raise TranscribeUnavailable(f"转写模型不可用：{type(exc).__name__}: {exc}") from exc
+    try:
+        segments, _info = model.transcribe(
+            video_path, language=language, vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 400},
+        )
+        out = []
+        for seg in segments:
+            text = (seg.text or "").strip()
+            if text:
+                out.append({"start": round(seg.start, 2), "end": round(seg.end, 2),
+                            "text": text})
+        return out
+    except Exception as exc:  # 解码/推理失败：同样是"出错"，不是"没人声"
+        raise TranscribeUnavailable(
+            f"转写失败：{type(exc).__name__}: {exc}") from exc
 
 
 def to_ass(segments: list[dict], out_path: str | Path, font_size: int = 58) -> str:

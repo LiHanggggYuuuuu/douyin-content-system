@@ -20,6 +20,15 @@ router = APIRouter(prefix="/api/viral", tags=["viral"])
 
 ALLOWED_EXT = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm", ".ts"}
 
+#: 本功能专用（且唯一）的 agent-browser 会话名。
+#:
+#: ⚠️ **必须显式传 `--session`**：不带时命令会落在 agent-browser 的**默认会话**上，
+#: 于是"关掉哪个浏览器"不由这段代码决定，而由"此刻还有谁在用默认会话"决定。
+#: 2026-10-01 业主实测后果：手动打开的抖音窗口被无 `--session` 的 `close` 关掉
+#: （守护进程拥有它启动的 Chrome 进程树，退出即终止该树：官方文档 core:428/1456）。
+#: 换名字要连 `docs/implementation-reports/P3.md` 的记录一起改。
+_VIRAL_SESSION = "dcc-viral"
+
 
 def _to_dict(v: ViralVideo) -> dict:
     return {
@@ -185,11 +194,32 @@ def import_url(payload: UrlImport, db: Session = Depends(get_db)):
     abjs = config.AGENT_BROWSER_JS
     env = _browser_env()  # 剔除无效代理，避免 ERR_NO_SUPPORTED_PROXIES
     page_title = ""
+    if not node or not abjs:
+        # ENV-01：依赖缺失时必须给出可执行的修复路径，而不是让空路径去 spawn 出一个
+        # 看不懂的 502。实测本机 agent-browser 未安装（npm 全局目录中不存在）。
+        raise HTTPException(
+            503,
+            "浏览器后备通道不可用：未找到 node 或 agent-browser 入口"
+            f"（node={node or '未找到'}，agent_browser={abjs or '未找到'}）。"
+            f"下载工具也未成功：{tool_note}。"
+            "修复方式：运行 `bash start.sh check` 查看缺失项并按其提示安装，"
+            "或设置环境变量 NODE_BIN / AGENT_BROWSER_JS 指向实际路径；"
+            "也可手动下载视频文件后用【本地导入】上传。",
+        )
     try:
+        # ⚠️ 每条命令都带**本功能专属的会话名**（2026-10-01 修）。
+        #
+        # 原来这里所有命令都不带 `--session`，包括最后那句裸 `close` —— 那意味着
+        # 关的是 agent-browser 的**默认会话**：范围不由这段代码决定，而是由
+        # "环境里此刻还有谁在用默认会话"决定。业主实际踩到的后果是"我手动打开的
+        # 抖音窗口被脚本关掉了"（agent-browser 的守护进程拥有它启动的 Chrome
+        # 进程树，守护进程退出会连窗口一起终止：官方文档 core:428 / 1456）。
+        # 给本功能独立的会话名之后，这里的 open/close 只在**自己的**窗口上生效。
+        session_args = ["--session", _VIRAL_SESSION]
         cmds = [
-            [node, abjs, "open", url],
-            [node, abjs, "wait", "3500"],
-            [node, abjs, "eval",
+            [node, abjs, *session_args, "open", url],
+            [node, abjs, *session_args, "wait", "3500"],
+            [node, abjs, *session_args, "eval",
              "(() => { const v=document.querySelector('video'); "
              "return JSON.stringify({src: (v && v.src && v.src.startsWith('http')) ? v.src : '', "
              "title: document.title}); })()"],
@@ -207,8 +237,9 @@ def import_url(payload: UrlImport, db: Session = Depends(get_db)):
                     page_title = d.get("title") or ""
                 except Exception:
                     src = (r.stdout or "").strip().strip('"')
-        # 关闭浏览器
-        subprocess.run([node, abjs, "close"], capture_output=True, timeout=30, env=env)
+        # 关闭浏览器：**只关自己这个会话**（原来是没有 `--session` 的裸 close）
+        subprocess.run([node, abjs, *session_args, "close"],
+                       capture_output=True, timeout=30, env=env)
     except Exception as e:
         raise HTTPException(502, f"浏览器解析失败: {str(e)[:150]}")
 

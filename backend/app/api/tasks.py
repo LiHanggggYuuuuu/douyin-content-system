@@ -27,7 +27,7 @@ def get_task(task_id: int):
 def retry_task(task_id: int, db: Session = Depends(get_db)):
     """失败任务一键重试（G-4，PRD 7 可靠性）。
 
-    仅支持带 retry 参数快照的任务类型（compose / breakdown-all）。
+    仅支持带 retry 参数快照的任务类型（compose / breakdown-all / breakdown）。
     成功提交返回新 task_id；不支持的 task_type 返回 422。
     """
     t = db.get(Task, task_id)
@@ -56,4 +56,17 @@ def retry_task(task_id: int, db: Session = Depends(get_db)):
         new_id = task_queue.submit("breakdown-all", _do_breakdown_all)
         return {"ok": True, "data": {"retried_from": task_id, "task_id": new_id,
                                      "reset_failed": n_reset}}
+    if t.task_type == "breakdown":
+        # P4 批次 5：拆解已迁到**持久作业中心**（`/api/v1/jobs`）。
+        #
+        # 这里刻意**不**保留一条"顺手也提交给作业中心"的兼容路径：
+        # 两套写入口 = 两套语义（幂等键、重试、取消、阶段产物都不同），
+        # 而症状会是"同一个动作有时走这条有时走那条"，排查时最费时的那类。
+        # 明确拒绝 + 指路，比"猜你想干什么"诚实。
+        raise HTTPException(
+            422,
+            "拆解已迁到持久作业中心：请到「作业中心」用 /api/v1/jobs/{id}/retry 重试，"
+            "或重新提交 POST /api/v1/references/{id}/breakdown。"
+            "旧的 /api/tasks 拆解任务不再被执行（无租约/无心跳/无重启恢复）",
+        )
     raise HTTPException(422, f"任务类型 {t.task_type} 不支持自动重试，请重新发起")

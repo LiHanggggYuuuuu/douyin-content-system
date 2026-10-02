@@ -4,11 +4,29 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from .services import runtime_env
+
 BASE_DIR = Path(__file__).resolve().parent.parent   # backend/
 PROJECT_DIR = BASE_DIR.parent                       # 项目根
 
 # 加载 backend/.env（API key 等敏感配置，勿提交 git）
 load_dotenv(BASE_DIR / ".env")
+
+_TRUTHY = ("1", "true", "yes", "on")
+
+
+def env_flag(name: str, default: bool = False) -> bool:
+    """把环境变量解析成布尔开关。
+
+    抽成函数而非内联表达式，是为了让"开关语义"可被单元测试直接钉住 ——
+    否则只能通过重新导入模块来间接验证，且测试结果会随本机 ``backend/.env``
+    漂移。空串按 ``default`` 处理（``FOO=`` 等价于未设置）。
+    """
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return bool(default)
+    return raw.strip().lower() in _TRUTHY
+
 
 # 数据目录
 DATA_DIR = Path(os.getenv("DCC_DATA_DIR", PROJECT_DIR / "data"))
@@ -17,6 +35,9 @@ PROXY_DIR = DATA_DIR / "proxy"        # 代理流（暂存）
 THUMB_DIR = DATA_DIR / "thumbs"       # 封面缩略图
 VIRAL_DIR = DATA_DIR / "viral"        # 爆款视频（解析用，不进入素材库）
 DB_PATH = DATA_DIR / "dcc.db"
+
+# 升级前备份目录（P1：受控迁移每次变更前生成一致副本）
+BACKUP_DIR = Path(os.getenv("DCC_BACKUP_DIR", BASE_DIR / "backups"))
 
 for d in (MEDIA_DIR, PROXY_DIR, THUMB_DIR, VIRAL_DIR, DATA_DIR):
     d.mkdir(parents=True, exist_ok=True)
@@ -58,12 +79,14 @@ DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
 ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
 
 # 浏览器自动化（抖音链接解析；agent-browser 已全局安装）
-NODE_BIN = os.getenv("NODE_BIN", "C:/Users/Administrator/.workbuddy/binaries/node/versions/22.22.2/node.exe")
-AGENT_BROWSER_JS = os.getenv(
-    "AGENT_BROWSER_JS",
-    "C:/Users/Administrator/.workbuddy/binaries/node/versions/22.22.2/node_modules/"
-    "agent-browser/bin/agent-browser.js",
-)
+# ENV-01 修复：旧实现把绝对路径写死为 .../node/versions/22.22.2/，
+# 而机器上的实际目录是 22.22.2-3，导致功能静默失效且无任何提示。
+# 改为探测式：显式环境变量 → 托管目录下版本最高者 → 系统 PATH。
+_node_path = runtime_env.discover_node_bin()
+_agent_browser_path = runtime_env.discover_agent_browser_js()
+
+NODE_BIN = str(_node_path) if _node_path else ""
+AGENT_BROWSER_JS = str(_agent_browser_path) if _agent_browser_path else ""
 
 # 抖音下载工具（jiji262/douyin-downloader，REST 模式）——链接导入 fallback
 # 独立服务跑在 8001；下载目录与 tools/douyin-downloader/config.yml 的 path 保持一致
@@ -73,3 +96,40 @@ VIRAL_DL_DIR.mkdir(parents=True, exist_ok=True)
 
 # 上传限制
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "2048"))
+
+# ============ P2 只读选品源（契约 §2）============
+# 安全约束：来源路径是**管理员本机设置**，不得由任意 HTTP 请求提供。
+# 因此这里只从环境变量或本机探测取值，API 层不接受请求体传入路径。
+# 探测顺序：显式环境变量 → 同级选品工程默认位置 → 未配置（UI 显示"未配置"+修复提示）。
+_SELECTION_CANDIDATES = (
+    Path(r"D:\WorkBuddy\电商自动化应用开发\data\selection.db"),
+)
+
+SELECTION_SOURCE_PATH = os.getenv("SELECTION_SOURCE_PATH", "").strip()
+SELECTION_SOURCE_PATH_DISCOVERY = "env"
+if not SELECTION_SOURCE_PATH:
+    for _cand in _SELECTION_CANDIDATES:
+        if _cand.exists():
+            SELECTION_SOURCE_PATH = str(_cand)
+            SELECTION_SOURCE_PATH_DISCOVERY = "probe"
+            break
+
+SELECTION_SOURCE_SYSTEM = os.getenv("SELECTION_SOURCE_SYSTEM", "selection-local")
+
+# 快照保留策略（业主 2026-09-17 指定：60 天）。
+# 原始请求仍可覆盖（便于演练/测试），但系统默认值以这里为准。
+# 自动清理**默认开启**（业主 2026-09-17 决定：60 天窗口，系统已进入常态投产，
+# 不需要人工记得来点一下）。三重保险使"开着"不等于"危险"：
+#   1) 保护集：最新成功指针 / 研究任务引用 / 运行中轮次 的快照永不删；
+#   2) 兜底：无论窗口怎么配，**至少保留一份**；
+#   3) 时序：只在整轮成功同步**已提交之后**执行，失败只记错误、不回滚同步。
+# 如需临时关闭（演练/排查）：设 SELECTION_SNAPSHOT_AUTO_PRUNE=0 即可。
+try:
+    SELECTION_SNAPSHOT_RETENTION_DAYS = int(
+        os.getenv("SELECTION_SNAPSHOT_RETENTION_DAYS", "60") or 60
+    )
+except ValueError:
+    SELECTION_SNAPSHOT_RETENTION_DAYS = 60
+
+SELECTION_SNAPSHOT_AUTO_PRUNE = env_flag("SELECTION_SNAPSHOT_AUTO_PRUNE", True)
+

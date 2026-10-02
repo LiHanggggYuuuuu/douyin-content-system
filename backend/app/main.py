@@ -1,4 +1,5 @@
-"""FastAPI 应用入口。启动: python run.py（自动建表 + 种子 + uvicorn）。"""
+"""FastAPI 应用入口。启动: python run.py（受控迁移 + 种子 + uvicorn）。"""
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -6,23 +7,66 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from . import config
+from . import bootstrap, config
 from .logging_config import setup_logging
 from .api import (assets as assets_api, attribution as attribution_api,
-                  editing as editing_api, publish as publish_api,
+                  discovery as discovery_api, editing as editing_api,
+                  health as health_api,
+                  jobs as jobs_api, maintenance as maintenance_api,
+                  multimodal as multimodal_api,
+                  products as products_api,
+                  publish as publish_api, selection as selection_api,
                   tags as tags_api, tasks as tasks_api, viral as viral_api)
-from .database import Base, SessionLocal, engine
+from .database import SessionLocal, engine
 
 setup_logging()  # 日志系统（P3-3）：控制台 + backend/logs/app.log
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    Base.metadata.create_all(bind=engine)
-    with SessionLocal() as db:
-        from .seed import seed_tags
-        seed_tags(db)
-    yield
+    # P1：schema 权威是 Alembic，启动只走受控迁移入口。
+    # 迁移失败必须让启动失败，不能在结构不明的库上继续服务。
+    bootstrap.bootstrap_database(session_factory=SessionLocal)
+
+    # P1.3 作业执行循环 —— P4 批次 5 补上**接线**（底座早就在了，缺的是这三件事：
+    # 注册 handler / 起循环 / 有生产者；理由见 services/job_handlers.py 的模块注释）。
+    #
+    # 顺序：先把上次进程遗留的中断作业恢复掉，再开始接受新流量。
+    # 不能颠倒 —— 恢复出来的作业会与正常请求争抢同一份资源。
+    from .services import job_runtime
+    from .services.job_handlers import build_handlers
+    from .services.job_worker import JobWorker
+    from .services.resource_limiter import ResourceLimiter
+
+    handlers = build_handlers()
+    store = job_runtime.get_store()
+    worker = JobWorker(store, handlers, limiter=ResourceLimiter())
+    app.state.job_store = store
+    app.state.job_worker = worker
+
+    outcome = worker.recover_on_startup()
+    app.state.job_outcome = outcome
+    logger.info("启动恢复完成 | %s", outcome)
+
+    # 开关在**这里**求值（不是 import 期）：这样测试能 monkeypatch 它，
+    # 而生产不设环境变量时默认开启。默认必须是"开" ——
+    # 一个"默认不跑"的执行循环比没有更糟：它会让 `/api/v1/jobs` 一直空着，
+    # 而业主看到的是"页面正常、任务就是不完成"。
+    enabled = config.env_flag("DCC_JOB_WORKER", True)
+    if enabled:
+        worker.start()
+        logger.info("作业执行循环已启动 | handlers=%s scan=%ss lease=%ss",
+                    sorted(handlers), store.scan_seconds, store.lease_seconds)
+    else:
+        logger.warning("作业执行循环**未启动**（DCC_JOB_WORKER=0）："
+                       "作业只会停在 QUEUED，健康检查会把这一项标红")
+    job_runtime.register(worker, types=list(handlers), enabled_by_config=enabled)
+    try:
+        yield
+    finally:
+        worker.stop()
+        job_runtime.unregister()
 
 
 app = FastAPI(title="抖音内容自动化生产系统", version="0.1.0", lifespan=lifespan)
@@ -42,6 +86,21 @@ app.include_router(editing_api.router)
 app.include_router(publish_api.router)
 app.include_router(attribution_api.router)
 app.include_router(tasks_api.router)
+# P1.3 新增：作业中心与健康分项（/health 由 health_api 提供，含旧 /api/health 兼容）
+app.include_router(jobs_api.router)
+app.include_router(health_api.router)
+# P2 新增：只读选品桥（来源路径仅来自管理员本机配置，接口不接受路径入参）
+app.include_router(selection_api.router)
+app.include_router(products_api.router)
+app.include_router(maintenance_api.router)
+# P3 新增：自动发现与候选池。**本命名空间不发起发现**（那由任务驱动）：
+# 只读候选池 / 写人工反馈 / 维护来源清单。
+app.include_router(discovery_api.router)
+# P4 新增：参考视频拆解与模板。媒体只按 id 出（**路径不进 URL**）；
+# 拆解异步走**持久作业中心**（P4 批次 5 从此前的 task_queue 迁来：
+# 那个是进程内线程池，进程重启后遗留的"执行中"行不会自己继续）；
+# 模板状态迁移有门槛与人工权限闸门。
+app.include_router(multimodal_api.router)
 
 # 媒体文件静态访问（仅本机）
 config.MEDIA_DIR.mkdir(parents=True, exist_ok=True)
@@ -50,8 +109,3 @@ config.THUMB_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/media", StaticFiles(directory=config.MEDIA_DIR), name="media")
 app.mount("/thumbs", StaticFiles(directory=config.THUMB_DIR), name="thumbs")
 app.mount("/outs", StaticFiles(directory=config.DATA_DIR / "outs"), name="outs")
-
-
-@app.get("/api/health")
-def health():
-    return {"ok": True, "service": "dcc-backend", "status": "up"}
