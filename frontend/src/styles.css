@@ -89,11 +89,19 @@ input, select { font: inherit; }
 
 /* ---------------- 素材库 ---------------- */
 .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 16px; }
-.toolbar input[type=text], .toolbar select {
+/* 文本输入框统一深色底。
+   原来只匹配 input[type=text]，但页面上不少 <input> 没写 type
+   （浏览器按 text 处理，属性选择器却匹配不到）⇒ 它们会渲染成默认的白底黑字。
+   改为排除法：非「文件 / 勾选 / 单选」的输入框一律按文本框上色。 */
+.toolbar input:not([type="file"]):not([type="checkbox"]):not([type="radio"]),
+.toolbar select {
   background: var(--panel); border: 1px solid var(--border);
   color: var(--text); border-radius: 8px; padding: 7px 10px;
 }
-.toolbar input[type=text] { width: 200px; }
+.toolbar input:not([type="file"]):not([type="checkbox"]):not([type="radio"]) {
+  width: 200px; max-width: 100%;
+}
+.toolbar input::placeholder { color: var(--text-dim); }
 
 .grid {
   display: grid;
@@ -173,3 +181,25 @@ input, select { font: inherit; }
   margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border);
 }
 .progress-text { font-size: 12px; color: var(--text-dim); }
+
+/* ---------------- 商品与事实（P2.2） ---------------- */
+/* 本页是「列表 → 详情」的纵向流，卡片多达 8 张，不能用 .workspace。
+   .workspace 是给「左预览 / 右面板」两块式工作台写的固定 380px 双列网格：
+   多张卡片按 DOM 顺序落格会串位（搜索栏占左列、新建商品落右列），
+   并把商品列表挤进 380px 窄列。 */
+.page-stack { display: flex; flex-direction: column; gap: 16px; }
+.page-stack > .toolbar { margin-bottom: 0; }
+
+/* 列表行：名称与状态一行，来源另起一行。
+   不能靠单行 flex 硬挤 —— 源记录 ID 是 32 位不可断 token，
+   它的 min-content 几乎等于整行宽，会把同行的商品名压成「一行一个字」。 */
+.row-item {
+  border: 1px dashed var(--border); border-radius: 8px;
+  padding: 8px 10px; margin-bottom: 6px;
+}
+.row-item .row-main { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.row-item .row-main .btn { max-width: 100%; text-align: left; }
+.row-item .row-sub {
+  margin-top: 5px; font-size: 11px; color: var(--text-dim);
+  overflow-wrap: anywhere;
+}

@@ -1,12 +1,44 @@
 import { useState } from "react";
 import AssetLibrary from "./pages/AssetLibrary";
 import DataCenter from "./pages/DataCenter";
+import DiscoveryPool from "./pages/DiscoveryPool";
 import EditingCenter from "./pages/EditingCenter";
+import ErrorBoundary from "./ErrorBoundary";
+import JobCenter from "./pages/JobCenter";
+import MultimodalBreakdown from "./pages/MultimodalBreakdown";
+import ProductFacts from "./pages/ProductFacts";
+import SelectionBridge from "./pages/SelectionBridge";
 import TagWorkspace from "./pages/TagWorkspace";
 import ViralCenter from "./pages/ViralCenter";
 
+type Page =
+  | "library"
+  | "workspace"
+  | "viral"
+  | "editing"
+  | "data"
+  | "jobs"
+  | "selection"
+  | "products"
+  | "discovery"
+  | "multimodal";
+
+//: 页面名（出错提示里显示，便于一眼定位是哪张页面崩的）
+const PAGE_NAME: Record<Page, string> = {
+  library: "素材库",
+  workspace: "打标工作台",
+  viral: "爆款解析",
+  editing: "智能成片",
+  data: "数据回流",
+  jobs: "任务中心",
+  selection: "选品桥",
+  products: "商品与事实",
+  discovery: "自动发现与候选池",
+  multimodal: "参考视频拆解",
+};
+
 export default function App() {
-  const [page, setPage] = useState<"library" | "workspace" | "viral" | "editing" | "data">("library");
+  const [page, setPage] = useState<Page>("library");
   const [activeAssetId, setActiveAssetId] = useState<number | null>(null);
 
   const openWorkspace = (id: number) => {
@@ -50,22 +82,66 @@ export default function App() {
         >
           📊 数据回流
         </button>
+        <button
+          className={`nav-item ${page === "jobs" ? "active" : ""}`}
+          onClick={() => setPage("jobs")}
+        >
+          ⚙️ 任务中心
+        </button>
+        <button
+          className={`nav-item ${page === "selection" ? "active" : ""}`}
+          onClick={() => setPage("selection")}
+        >
+          🔗 选品桥
+        </button>
+        <button
+          className={`nav-item ${page === "products" ? "active" : ""}`}
+          onClick={() => setPage("products")}
+        >
+          📦 商品与事实
+        </button>
+        <button
+          className={`nav-item ${page === "discovery" ? "active" : ""}`}
+          onClick={() => setPage("discovery")}
+        >
+          🔍 自动发现
+        </button>
+        <button
+          className={`nav-item ${page === "multimodal" ? "active" : ""}`}
+          onClick={() => setPage("multimodal")}
+        >
+          🎞️ 参考视频拆解
+        </button>
       </aside>
       <main className="main">
-        {page === "library" ? (
-          <AssetLibrary onOpenWorkspace={openWorkspace} />
-        ) : page === "workspace" ? (
-          <TagWorkspace
-            assetId={activeAssetId!}
-            onBack={() => setPage("library")}
-          />
-        ) : page === "viral" ? (
-          <ViralCenter />
-        ) : page === "editing" ? (
-          <EditingCenter />
-        ) : (
-          <DataCenter />
-        )}
+        {/* 页面级错误边界：某页渲染抛错时显示可读提示，而不是整页白屏。
+            key=page 让切换页面时自动复位错误状态。 */}
+        <ErrorBoundary key={page} name={PAGE_NAME[page]}>
+          {page === "library" ? (
+            <AssetLibrary onOpenWorkspace={openWorkspace} />
+          ) : page === "workspace" ? (
+            <TagWorkspace
+              assetId={activeAssetId!}
+              onBack={() => setPage("library")}
+            />
+          ) : page === "viral" ? (
+            <ViralCenter />
+          ) : page === "editing" ? (
+            <EditingCenter />
+          ) : page === "jobs" ? (
+            <JobCenter />
+          ) : page === "selection" ? (
+            <SelectionBridge />
+          ) : page === "products" ? (
+            <ProductFacts />
+          ) : page === "discovery" ? (
+            <DiscoveryPool />
+          ) : page === "multimodal" ? (
+            <MultimodalBreakdown />
+          ) : (
+            <DataCenter />
+          )}
+        </ErrorBoundary>
       </main>
     </div>
   );
