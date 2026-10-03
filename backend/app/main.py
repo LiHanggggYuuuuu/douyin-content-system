@@ -12,6 +12,7 @@ from .logging_config import setup_logging
 from .api import (asset_identity as asset_identity_api,
                   asset_shots as asset_shots_api,
                   assets as assets_api, attribution as attribution_api,
+                  content_briefs as content_briefs_api,
                   discovery as discovery_api, editing as editing_api,
                   health as health_api,
                   jobs as jobs_api, maintenance as maintenance_api,
@@ -110,6 +111,10 @@ app.include_router(asset_identity_api.router)
 # 入库时自动切镜头、探测质量信号、把口播句边界归到镜头；**边界不是真值**，
 # 人可以改（改完 version+1，重跑自动切分不会冲掉人工边界）。
 app.include_router(asset_shots_api.router)
+# P5 新增：内容任务书与拍摄清单（契约 §3 ``content_briefs`` / §11 ``POST /briefs``）。
+# 生成是**确定性**的（同输入同产物、可复算），口播句只能由已确认事实拼出；
+# 缺证据只要求补录、不生成断言；批准走 §11 的"未确认事实拒绝"。
+app.include_router(content_briefs_api.router)
 
 # 媒体文件静态访问（仅本机）
 config.MEDIA_DIR.mkdir(parents=True, exist_ok=True)

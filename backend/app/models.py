@@ -691,6 +691,87 @@ class AssetShot(Base):
         }
 
 
+class ContentBrief(Base):
+    """内容任务书（契约 §3 ``content_briefs``；主 PRD §8 B-01/B-02；实施手册 P5.1；验收 T20）。
+
+    契约那一行的原文是：
+
+        | content_briefs | id,product_ids,variant_ids,fact_version_ids,template_version_id,
+          objective,status,version | 版本改变使未渲染计划待复核 |
+
+    契约给的八列**全部落成同名列**。实施者新增的列（契约要求"在迁移报告中逐项说明映射"）：
+
+    - ``body`` / ``body_hash``：任务书正文与**输入指纹**。契约列里没有"正文"这一层，
+      但 B-01 的输出（目标观众 / 主卖点 / 开头候选 / 完整口播 / 逐段镜头要求 /
+      事实来源 / 未知项 / 拍摄清单 / 备选方案）必须有个落点 —— 与
+      ``template_versions.body`` 同法用 JSON。
+    - ``unknown_facts`` / ``fact_gaps``：**缺什么**要单独成列，不埋在 body 里。
+      B-01 写"事实来源、未知项"，T18 要求"缺失事实明确待确认"，而契约 §11 的
+      ``POST /briefs/{version}/approve`` 要能**不解析 body 就拒绝**。
+    - ``brief_key``：业务键指纹（商品集合 + 规格集合 + 目的 + 模板版本）。
+      ``(brief_key, version)`` 唯一 ⇒「版本改变使未渲染计划待复核」这条约束可查、可幂等。
+    - ``producer``：这份任务书**谁产出的**（``deterministic`` / ``model:<name>``）。
+      与 P4 模板同理 —— 不记来源，事后分不清人写的与模型写的。
+    - ``approved_at`` / ``approved_by``：B-01 的"已批准版本"要有落点，
+      否则"批准过"只是响应里回显一下就消失。
+
+    ⚠️ **不建外键**：上面四个 id 类字段都用字符串/JSON 表达，与
+    ``asset_products`` / ``asset_shots`` 一致 —— 这是一次性输入快照，
+    不该因为上游删了商品就把历史任务书级联删掉。
+    """
+
+    __tablename__ = "content_briefs"
+    __table_args__ = (
+        UniqueConstraint("brief_key", "version", name="uq_content_briefs_key_version"),
+        CheckConstraint("version > 0", name="ck_content_briefs_version_positive"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    #: 本次任务书覆盖的商品（主商品 + 辅助商品，B-02 要求显式列出）
+    product_ids: Mapped[list] = mapped_column(JSON, default=list)
+    variant_ids: Mapped[list] = mapped_column(JSON, default=list)
+    #: **固定本次输入**的事实版本 id（不是"取最新"）—— 事实变了要显式生成新版本
+    fact_version_ids: Mapped[list] = mapped_column(JSON, default=list)
+    template_version_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    objective: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    #: DRAFT / PREP（未到货准备版）/ READY（事实齐、可拍）/ APPROVED / SUPERSEDED
+    status: Mapped[str] = mapped_column(String(24), default="DRAFT", index=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    brief_key: Mapped[str] = mapped_column(String(64), index=True)
+    body: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    body_hash: Mapped[str] = mapped_column(String(64))
+    #: 待确认事实（B-01「未知项」；approve 时的拒绝依据）
+    unknown_facts: Mapped[list] = mapped_column(JSON, default=list)
+    #: 缺证据、需要补录的事实键（P5.1 第 2 条「缺证据要求补录」）
+    fact_gaps: Mapped[list] = mapped_column(JSON, default=list)
+    producer: Mapped[str] = mapped_column(String(64), default="deterministic")
+    created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    approved_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow,
+                                                 onupdate=_utcnow)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "product_ids": list(self.product_ids or []),
+            "variant_ids": list(self.variant_ids or []),
+            "fact_version_ids": list(self.fact_version_ids or []),
+            "template_version_id": self.template_version_id,
+            "objective": self.objective, "status": self.status,
+            "version": self.version, "brief_key": self.brief_key,
+            "body": self.body, "body_hash": self.body_hash,
+            "unknown_facts": list(self.unknown_facts or []),
+            "fact_gaps": list(self.fact_gaps or []),
+            "producer": self.producer, "created_by": self.created_by,
+            "approved_at": self.approved_at.isoformat() if self.approved_at else None,
+            "approved_by": self.approved_by,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
 class ResearchTask(Base):
     """研究任务。固定本次输入的快照 id 与偏好版本。"""
 
