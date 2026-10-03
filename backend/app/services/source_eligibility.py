@@ -192,11 +192,16 @@ def evaluate(
     fact_version: ProductFactVersion | None = None,
     snapshot_id: str | None = None,
     used_variant_ids: Sequence[str] = (),
+    used_asset_ids: Sequence[int | str] = (),
 ) -> EligibilityResult:
     """在一个检查点上核验源资格与商品事实。**每次调用都实时读源。**
 
     ``used_variant_ids``：本次任务**实际用到的素材**各自归属的规格 id。
     非空时会在四个检查点上强制执行 T08 的"不得使用同商品其它规格素材"。
+    默认空 ⇒ 行为与接线前完全一致（向后兼容）。
+
+    ``used_asset_ids``：本次任务**实际用到的素材** id。非空时会核验每条素材自己的
+    来源权利类型与身份确认状态（T21、主 PRD §9、§10 C-01 硬过滤"非参考素材"）。
     默认空 ⇒ 行为与接线前完全一致（向后兼容）。
     """
     if checkpoint not in CHECKPOINTS:
@@ -370,6 +375,38 @@ def evaluate(
             "sibling_variant_count": len(siblings),
         }
 
+    # ---- 步骤 8.6：素材自身的身份与来源权利（T21 / 主 PRD §9 / §10 C-01） ----
+    #
+    # §10 C-01 的硬过滤第一条就是"非参考素材"，主 PRD §9 写着
+    # "reference绝不进入生产候选"、"素材就绪门槛：…**身份确认**、允许用途确认"。
+    # 这些约束此前**任何地方都判不了** —— 素材上根本没有任何权利/身份字段。
+    # P5 批次 2 先把字段补上（`assets.rights_scope` + `asset_products`），
+    # 这一步才第一次让它们**真的生效**（而不是又一个"看起来有门"的约束）。
+    #
+    # ⚠️ **函数内导入**：与 8.5 保持同一形状。`asset_index` 目前只依赖 `..models`，
+    #    顶层导入也不会成环；但把"素材侧"整体留在函数体内，是为了让
+    #    `asset_index` 将来可以自由复用商品侧模块而不连锁成环。
+    asset_detail: dict[str, Any] = {}
+    if used_asset_ids:
+        from .asset_index import check_assets_for_production
+
+        decision = check_assets_for_production(db, used_asset_ids)
+        if not decision.ok:
+            return _blocked(
+                db, checkpoint=checkpoint, target_kind=target_kind, target_id=target_id,
+                code=decision.code or "ASSET_NOT_PRODUCTION_READY",
+                message=decision.message,
+                ui_action=decision.ui_action,
+                live=live,
+                detail={**base_detail,
+                        "offending_asset_ids": list(decision.offending),
+                        "assets": decision.detail.get("assets", {})})
+        asset_detail = {
+            "checked_asset_ids": sorted(
+                {str(a) for a in used_asset_ids if a not in (None, "")}),
+            "checked_asset_count": int(decision.detail.get("checked", 0)),
+        }
+
     # ---- 步骤 9：到货状态（只在"正式成片就绪/发布"才成为硬条件） ----
     arrival = variant.arrival_state if variant is not None else None
     if variant is not None:
@@ -428,7 +465,7 @@ def evaluate(
                         "unconfirmed_fields": unconfirmed})
 
     # ---- 全部通过 ----
-    detail = {**base_detail, "checkpoint": checkpoint, **scope_detail}
+    detail = {**base_detail, "checkpoint": checkpoint, **scope_detail, **asset_detail}
     if variant is not None:
         detail["variant_key"] = variant.variant_key
         detail["arrival_state"] = variant.arrival_state

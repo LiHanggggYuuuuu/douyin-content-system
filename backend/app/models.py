@@ -35,6 +35,20 @@ class Asset(Base):
     aspect_ratio: Mapped[str] = mapped_column(String(16), default="")  # 9:16 / 16:9 / 1:1 / 其它
     has_audio: Mapped[bool] = mapped_column(Boolean, default=False)
 
+    # ---- P5：素材身份与来源（主 PRD §9 / 契约 §3 / 实施手册 P5.2）----
+    # 内容 sha256：同内容**精确去重**（T21「相同 hash 不重复占用」）。
+    # ⚠️ 旧行一律留 NULL —— 它们是 P5 之前入库的，**当时没有哈希事实**；
+    #    绝不拿"现在算出来的值"回填（那就是为旧数据编造当时不存在的观测）。
+    content_hash: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, unique=True, index=True)
+    # 来源权利类型：self_shot / licensed / reference（主 PRD §9 原文）。
+    # ⚠️ NULL = **用途未确认**，不是"默认可生产"。门控把 NULL 直接判为未确认。
+    rights_scope: Mapped[str | None] = mapped_column(String(16), nullable=True, index=True)
+    # 拍摄时间（P5.2「记录…拍摄时间」）。未知记 null，**不用上传时间顶替**。
+    shot_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 授权信息（P5.2「…和授权信息」）。自由文本备注，不做结构化解析。
+    license_note: Mapped[str | None] = mapped_column(String(512), nullable=True)
+
     # 状态机: uploading → auto_tagged(待人工) → ready（门控：仅 ready 可被剪辑选中）
     status: Mapped[str] = mapped_column(String(32), default="uploading",
                                         index=True)
@@ -62,6 +76,11 @@ class Asset(Base):
             "status": self.status, "tags": self.tags or {},
             "starred": self.starred, "folder_id": self.folder_id,
             "upload_time": self.upload_time.isoformat() if self.upload_time else None,
+            # P5：身份与来源事实（读回口径与写入口径一致，未知一律 null）
+            "content_hash": self.content_hash,
+            "rights_scope": self.rights_scope,
+            "shot_at": self.shot_at.isoformat() if self.shot_at else None,
+            "license_note": self.license_note,
         }
         if with_paths:
             from pathlib import Path
@@ -532,6 +551,60 @@ class ProductionGateCheck(Base):
     source_reachable: Mapped[bool] = mapped_column(Boolean, default=True)
     snapshot_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     checked_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+# ------------------------------------------------- P5 素材身份（契约 §3）
+class AssetProduct(Base):
+    """素材 ↔ 商品的**多对多**身份绑定（契约 §3：``多对多，单镜头允许明确多商品``）。
+
+    为什么不是 ``assets`` 上的一个 ``variant_id`` 列
+    -------------------------------------------------
+    契约把这条约束写成了**多对多**，因为一条素材可以同时展示主商品与辅助商品
+    （主 PRD §9「成套搭配」、P5.2「同镜头多商品显式标注」、T21「多商品有显式标签」）。
+    单值列一旦落地，"多商品"就只能靠往字符串里塞分隔符，事后无法查询也无法约束。
+
+    ``identity_status`` 的取值口径
+    -----------------------------
+    - ``CANDIDATE`` —— **上传时由人显式选择**了该规格（契约 §11 的"身份候选"）。
+      这是"有人指认"，**不等于**"已确认"。
+    - ``CONFIRMED`` —— 人工确认（P5.2「人工确认商品身份」），必须记 ``confirmed_by``。
+
+    ⚠️ 主 PRD §9 的 ``UNASSIGNED`` 是**素材级**的派生值：一条素材上没有任何绑定行
+    就是 ``UNASSIGNED``（见 ``services/asset_index.py::identity_state``）。
+    这里刻意不建 ``variant_id=NULL`` 的行 —— 唯一约束 ``(asset_id, variant_id)``
+    在 NULL 上不生效，那会给出"同一素材有多行 UNASSIGNED"这种无法约束的脏数据。
+
+    ⚠️ **绝不**按视觉相似度写 ``CONFIRMED``（主 PRD §9「不靠视觉自动确认身份」）。
+    """
+    __tablename__ = "asset_products"
+    __table_args__ = (
+        UniqueConstraint("asset_id", "variant_id", name="uq_asset_products_asset_variant"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    # assets.id 是自增整数（沿用既有表），与 template_transitions 一样建 DB 级外键 + 级联
+    asset_id: Mapped[int] = mapped_column(
+        ForeignKey("assets.id", ondelete="CASCADE"), index=True)
+    # ⚠️ 刻意**不建**到 product_variants 的外键：与既有
+    #    ``product_variants.product_id`` / ``product_fact_versions.variant_id`` 一致，
+    #    商品侧的身份一律用字符串 id 表达，避免删除商品时产生级联歧义。
+    variant_id: Mapped[str] = mapped_column(String(36), index=True)
+    identity_status: Mapped[str] = mapped_column(String(24), default="CANDIDATE")
+    # 身份依据：谁、凭什么认定这条素材属于该规格（人工填写，可为空）
+    evidence: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    confirmed_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow,
+                                                 onupdate=_utcnow)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "asset_id": self.asset_id, "variant_id": self.variant_id,
+            "identity_status": self.identity_status, "evidence": self.evidence,
+            "confirmed_by": self.confirmed_by,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
 
 
 class ResearchTask(Base):

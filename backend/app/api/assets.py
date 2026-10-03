@@ -3,8 +3,9 @@ import copy
 import shutil
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .. import config
@@ -18,11 +19,57 @@ ALLOWED_EXT = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm", ".ts"}
 
 
 # ---------------------------------------------------------------- 上传
+def _parse_shot_at(raw: str | None):
+    """拍摄时间：接受 ISO 日期或日期时间。**解析不了就报错**，不静默丢掉。"""
+    if raw is None or not str(raw).strip():
+        return None
+    from datetime import datetime
+
+    text = str(raw).strip()
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        raise HTTPException(
+            400, f"拍摄时间 {text!r} 无法解析，请用 ISO 格式（如 2026-10-03 或 2026-10-03T14:30:00）")
+
+
 @router.post("/assets/upload")
-def upload_asset(file: UploadFile = File(...), db: Session = Depends(get_db)):
+def upload_asset(
+    file: UploadFile = File(...),
+    rights_scope: str | None = Form(None),
+    shot_at: str | None = Form(None),
+    license_note: str | None = Form(None),
+    variant_ids: list[str] | None = Form(None),
+    db: Session = Depends(get_db),
+):
+    """素材入库（契约 §11：``multipart ＋ 身份候选``，**入库不自动 ready**）。
+
+    P5 批次 2 起，入库这一步就记录身份与来源事实（此前这些字段在**任何地方**
+    都不存在，所以"素材归属哪个规格"只能靠事后猜）：
+
+    - ``content_hash``：内容 sha256，同内容**精确去重**（T21「相同 hash 不重复占用」）；
+    - ``rights_scope`` / ``shot_at`` / ``license_note``（主 PRD §9、实施手册 P5.2）；
+    - ``variant_ids``（可重复表单字段）：**身份候选**。只登记，**不确认** ——
+      主 PRD §9「不靠视觉自动确认身份」，同理也不靠"上传"这个动作自动确认。
+      确认走 ``PATCH /api/v1/assets/{id}/identity``。
+
+    ⚠️ ``rights_scope`` 留空即 NULL（**用途未确认**），**不默认** ``self_shot``：
+    替业主声明权利不是实现者能做的事。
+    """
+    from ..services import asset_index
+
     ext = Path(file.filename or "").suffix.lower()
     if ext not in ALLOWED_EXT:
         raise HTTPException(400, f"不支持的文件类型 {ext}，支持: {sorted(ALLOWED_EXT)}")
+
+    # ⚠️ **先校验、后写盘**：任何参数错误都必须在落盘之前抛出。
+    #    否则接口报 400、素材却已经留在库里和磁盘上，成为一条"报错了但存在"的脏数据。
+    try:
+        rights = asset_index.validate_rights_scope(rights_scope)
+        candidates = asset_index.assert_variants_exist(db, variant_ids or [])
+    except asset_index.AssetIndexError as exc:
+        raise HTTPException(400, f"{exc.code}: {exc.message}")
+    confirm_shot_at = _parse_shot_at(shot_at)
 
     import uuid
     uid = uuid.uuid4().hex[:12]
@@ -39,11 +86,59 @@ def upload_asset(file: UploadFile = File(...), db: Session = Depends(get_db)):
                 dest.unlink(missing_ok=True)
                 raise HTTPException(413, f"超过上传上限 {config.MAX_UPLOAD_MB}MB")
 
+    # ---- 内容去重：先算哈希，再决定是"新入库"还是"复用原片" ----
+    content_hash = asset_index.compute_content_hash(dest)
+    existing = asset_index.find_by_content_hash(db, content_hash)
+    if existing is not None:
+        # 原片已在库：**不覆盖、不新增文件**，只登记这次新的业务引用。
+        # 磁盘上刚写下的这份是同一份字节，删掉就是"相同 hash 不重复占用"。
+        dest.unlink(missing_ok=True)
+        bindings = asset_index.declare_candidates(
+            db, asset=existing, variant_ids=candidates,
+            evidence={"source": "upload_candidate", "original_filename": file.filename})
+        db.commit()
+        db.refresh(existing)
+        return {"ok": True, "data": {
+            "asset": existing.to_dict(with_paths=True),
+            "deduplicated": True,
+            "deduplicated_against_hash": content_hash,
+            "auto_tag": None,
+            "bindings": asset_index.list_bindings(db, existing.id),
+            "identity_state": asset_index.identity_state(db, existing.id),
+        }}
+
     asset = Asset(filename=file.filename or safe_name,
-                  file_path=str(dest), status="uploading")
+                  file_path=str(dest), status="uploading",
+                  content_hash=content_hash, rights_scope=rights,
+                  shot_at=confirm_shot_at, license_note=license_note)
     db.add(asset)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # 并发上传同一份内容：唯一索引挡住了第二条。这不是错误，是去重生效。
+        db.rollback()
+        dest.unlink(missing_ok=True)
+        existing = asset_index.find_by_content_hash(db, content_hash)
+        if existing is None:            # 不是去重能解释的冲突 ⇒ 如实抛出去
+            raise
+        asset_index.declare_candidates(db, asset=existing, variant_ids=candidates,
+                                       evidence={"source": "upload_candidate"})
+        db.commit()
+        db.refresh(existing)
+        return {"ok": True, "data": {
+            "asset": existing.to_dict(with_paths=True),
+            "deduplicated": True,
+            "deduplicated_against_hash": content_hash,
+            "auto_tag": None,
+            "bindings": asset_index.list_bindings(db, existing.id),
+            "identity_state": asset_index.identity_state(db, existing.id),
+        }}
     db.refresh(asset)
+
+    # 身份候选（只登记，不确认）
+    asset_index.declare_candidates(
+        db, asset=asset, variant_ids=candidates,
+        evidence={"source": "upload_candidate", "original_filename": file.filename})
 
     # 抽封面
     thumb = config.THUMB_DIR / f"{asset.id}.jpg"
@@ -62,8 +157,13 @@ def upload_asset(file: UploadFile = File(...), db: Session = Depends(get_db)):
 
     db.commit()
     db.refresh(asset)
-    return {"ok": True, "data": {"asset": asset.to_dict(with_paths=True),
-                                 "auto_tag": result}}
+    return {"ok": True, "data": {
+        "asset": asset.to_dict(with_paths=True),
+        "deduplicated": False,
+        "auto_tag": result,
+        "bindings": asset_index.list_bindings(db, asset.id),
+        "identity_state": asset_index.identity_state(db, asset.id),
+    }}
 
 
 # ---------------------------------------------------------------- 检索

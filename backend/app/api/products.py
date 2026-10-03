@@ -361,6 +361,9 @@ class EligibilityRequest(BaseModel):
     #: 本次任务**实际用到的素材**分别归属哪个规格（T08：不同规格素材不可混用）。
     #: 传了就强制判定；不传则行为与接线前一致。
     used_variant_ids: list[str] = Field(default_factory=list)
+    #: 本次任务**实际用到的素材** id（T21 / 主 PRD §9：reference 永不进生产候选、
+    #: 素材就绪门槛含"身份确认"与"允许用途确认"）。传了就强制判定。
+    used_asset_ids: list[str] = Field(default_factory=list)
 
 
 @router.post("/eligibility/check")
@@ -387,7 +390,8 @@ def check_eligibility(payload: EligibilityRequest) -> dict[str, Any]:
         result = eligibility.evaluate(
             db, _reader(), product, checkpoint=payload.checkpoint,
             variant=variant, required_fact_fields=payload.required_fact_fields,
-            used_variant_ids=payload.used_variant_ids)
+            used_variant_ids=payload.used_variant_ids,
+            used_asset_ids=payload.used_asset_ids)
         db.commit()
         out = result.as_dict()
         out["ok"] = result.allowed

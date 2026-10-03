@@ -9,7 +9,8 @@ from fastapi.staticfiles import StaticFiles
 
 from . import bootstrap, config
 from .logging_config import setup_logging
-from .api import (assets as assets_api, attribution as attribution_api,
+from .api import (asset_identity as asset_identity_api,
+                  assets as assets_api, attribution as attribution_api,
                   discovery as discovery_api, editing as editing_api,
                   health as health_api,
                   jobs as jobs_api, maintenance as maintenance_api,
@@ -101,6 +102,9 @@ app.include_router(discovery_api.router)
 # 那个是进程内线程池，进程重启后遗留的"执行中"行不会自己继续）；
 # 模板状态迁移有门槛与人工权限闸门。
 app.include_router(multimodal_api.router)
+# P5 新增：素材身份与来源（契约 §3 / 主 PRD §9）。**入库即记身份候选**，
+# 但确认是**单独的人工动作**（不靠上传动作、更不靠视觉相似度自动确认）。
+app.include_router(asset_identity_api.router)
 
 # 媒体文件静态访问（仅本机）
 config.MEDIA_DIR.mkdir(parents=True, exist_ok=True)

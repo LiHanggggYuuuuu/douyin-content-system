@@ -231,6 +231,80 @@ def test_eligibility_endpoint_enforces_material_variant_scope(client, wired):
     assert good["allowed"] is True, (good["reason_code"], good["message"])
 
 
+def _make_asset(client=None, *, rights_scope, identity_confirmed, db=None):
+    """建一条素材（P5 批次 2 的字段就在 assets 上），返回 asset_id。"""
+    from app.database import SessionLocal
+    from app.models import Asset
+    from app.services import asset_index
+
+    with SessionLocal() as session:
+        asset = Asset(filename="x.mp4", file_path="D:/not/here/x.mp4",
+                      status="ready", rights_scope=rights_scope)
+        session.add(asset)
+        session.commit()
+        session.refresh(asset)
+        if identity_confirmed:
+            asset_index.confirm_binding(session, asset=asset,
+                                        variant_id=identity_confirmed,
+                                        confirmed_by="店主张三")
+            session.commit()
+        return asset.id
+
+
+def test_eligibility_endpoint_enforces_asset_source_rights(client, wired):
+    """T21 接线（HTTP 层）：``used_asset_ids`` 指到 reference 素材 ⇒ 端点必须拒绝。
+
+    主 PRD §9「reference绝不进入生产候选」；§10 C-01 硬过滤第一条就是"非参考素材"。
+    """
+    product_id, variant_id = _prepare(client, wired)
+    reference_asset = _make_asset(rights_scope="reference", identity_confirmed=variant_id)
+
+    bad = client.post("/api/v1/eligibility/check", json={
+        "product_id": product_id, "variant_id": variant_id,
+        "checkpoint": "START", "used_asset_ids": [str(reference_asset)]}).json()
+    assert bad["allowed"] is False
+    assert bad["reason_code"] == "REFERENCE_ASSET_IN_PRODUCTION"
+    assert bad["detail"]["offending_asset_ids"] == [str(reference_asset)]
+
+    good_asset = _make_asset(rights_scope="self_shot", identity_confirmed=variant_id)
+    good = client.post("/api/v1/eligibility/check", json={
+        "product_id": product_id, "variant_id": variant_id,
+        "checkpoint": "START", "used_asset_ids": [str(good_asset)]}).json()
+    assert good["allowed"] is True, (good["reason_code"], good["message"])
+    assert good["detail"]["checked_asset_ids"] == [str(good_asset)]
+
+
+def test_eligibility_endpoint_rejects_unconfirmed_asset_identity(client, wired):
+    """T21「未知商品需人工确认」：只有候选、没有确认的素材不得进生产候选。"""
+    product_id, variant_id = _prepare(client, wired)
+    candidate_only = _make_asset(rights_scope="self_shot", identity_confirmed=None)
+
+    from app.database import SessionLocal
+    from app.models import Asset
+    from app.services import asset_index
+
+    with SessionLocal() as session:
+        asset_index.declare_candidates(session, asset=session.get(Asset, candidate_only),
+                                       variant_ids=[variant_id])
+        session.commit()
+
+    resp = client.post("/api/v1/eligibility/check", json={
+        "product_id": product_id, "variant_id": variant_id,
+        "checkpoint": "START", "used_asset_ids": [str(candidate_only)]}).json()
+    assert resp["allowed"] is False
+    assert resp["reason_code"] == "ASSET_IDENTITY_UNCONFIRMED"
+
+
+def test_omitting_used_asset_ids_keeps_previous_behaviour(client, wired):
+    """向后兼容：不传 ``used_asset_ids`` ⇒ 行为与接线前**完全一致**（放行）。"""
+    product_id, variant_id = _prepare(client, wired)
+    resp = client.post("/api/v1/eligibility/check", json={
+        "product_id": product_id, "variant_id": variant_id,
+        "checkpoint": "START"}).json()
+    assert resp["allowed"] is True, (resp["reason_code"], resp["message"])
+    assert "checked_asset_ids" not in resp["detail"]
+
+
 def test_gate_checks_endpoint_exposes_history(client, wired):
     product_id, variant_id = _prepare(client, wired)
     client.post("/api/v1/eligibility/check", json={

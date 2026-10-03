@@ -58,6 +58,9 @@ NON_LEGACY_TABLES = (
     "template_families",
     "template_versions",
     "template_transitions",
+    # P5 素材身份（仅 asset_products 是新表；assets 上另有 4 个新列，
+    # 见 LEGACY_MISSING_COLUMNS —— 那里才是"库里应该有、遗留库不该有"的落点）
+    "asset_products",
 )
 
 # 兼容旧名（P1 时期的调用点）
@@ -65,6 +68,15 @@ P1_NEW_TABLES = NON_LEGACY_TABLES
 
 # 遗留库中不存在的列
 LEGACY_MISSING_COLUMNS = {
+    # ⚠️ P5：这四个列必须真的从遗留库里删掉。否则"遗留库"其实已经带着新列，
+    #    迁移里的 add_column 分支**永远不会被执行**，而用例照样全绿 ——
+    #    断言在错处通过，比红更难发现。
+    "assets": (
+        "content_hash",
+        "rights_scope",
+        "shot_at",
+        "license_note",
+    ),
     "video_outs": (
         "publish_platform",
         "publish_link",
@@ -104,7 +116,8 @@ def build_legacy_db(db_path: Path, *, with_rows: bool = True) -> None:
         for t in NON_LEGACY_TABLES:
             conn.exec_driver_sql(f'DROP TABLE IF EXISTS "{t}"')
         # 索引必须先于列删除，否则 SQLite 拒绝 DROP COLUMN
-        for idx in ("ix_video_outs_binding_state",):
+        for idx in ("ix_video_outs_binding_state",
+                    "ix_assets_content_hash", "ix_assets_rights_scope"):
             conn.exec_driver_sql(f'DROP INDEX IF EXISTS "{idx}"')
         for table, cols in LEGACY_MISSING_COLUMNS.items():
             for col in cols:
