@@ -193,6 +193,7 @@ def evaluate(
     snapshot_id: str | None = None,
     used_variant_ids: Sequence[str] = (),
     used_asset_ids: Sequence[int | str] = (),
+    used_shot_ids: Sequence[int | str] = (),
 ) -> EligibilityResult:
     """在一个检查点上核验源资格与商品事实。**每次调用都实时读源。**
 
@@ -202,6 +203,10 @@ def evaluate(
 
     ``used_asset_ids``：本次任务**实际用到的素材** id。非空时会核验每条素材自己的
     来源权利类型与身份确认状态（T21、主 PRD §9、§10 C-01 硬过滤"非参考素材"）。
+    默认空 ⇒ 行为与接线前完全一致（向后兼容）。
+
+    ``used_shot_ids``：本次任务**实际用到的镜头** id。非空时核验每条镜头自己是否就绪
+    （T21「低质片保留但不可静默当合格」、§10 硬过滤"已就绪、没有排除区间"）。
     默认空 ⇒ 行为与接线前完全一致（向后兼容）。
     """
     if checkpoint not in CHECKPOINTS:
@@ -407,6 +412,35 @@ def evaluate(
             "checked_asset_count": int(decision.detail.get("checked", 0)),
         }
 
+    # ---- 步骤 8.7：镜头的就绪状态（T21 / §10 硬过滤「已就绪、没有排除区间」） ----
+    #
+    # 主 PRD §9「素材就绪门槛…可用时间区间非空、关键质量问题已处理」与 §10 硬过滤
+    # 都是**镜头级**的判定。`assert_shot_ready_for_production` 早已实现，但此前
+    # **全库零调用点**（和 8.5 的 `check_variant_scope` 一样，是"画上去的门"）。
+    # 这一步让它第一次真的挡住生产动作。
+    #
+    # ⚠️ **函数内导入**：与 8.5/8.6 同一形状，保持"素材侧整体留在函数体内"。
+    shot_detail: dict[str, Any] = {}
+    if used_shot_ids:
+        from .asset_index import check_shots_for_production
+
+        decision = check_shots_for_production(db, used_shot_ids)
+        if not decision.ok:
+            return _blocked(
+                db, checkpoint=checkpoint, target_kind=target_kind, target_id=target_id,
+                code=decision.code or "SHOT_NOT_READY",
+                message=decision.message,
+                ui_action=decision.ui_action,
+                live=live,
+                detail={**base_detail,
+                        "offending_shot_ids": list(decision.offending),
+                        "shots": decision.detail.get("shots", {})})
+        shot_detail = {
+            "checked_shot_ids": sorted(
+                {str(s) for s in used_shot_ids if s not in (None, "")}),
+            "checked_shot_count": int(decision.detail.get("checked", 0)),
+        }
+
     # ---- 步骤 9：到货状态（只在"正式成片就绪/发布"才成为硬条件） ----
     arrival = variant.arrival_state if variant is not None else None
     if variant is not None:
@@ -465,7 +499,8 @@ def evaluate(
                         "unconfirmed_fields": unconfirmed})
 
     # ---- 全部通过 ----
-    detail = {**base_detail, "checkpoint": checkpoint, **scope_detail, **asset_detail}
+    detail = {**base_detail, "checkpoint": checkpoint, **scope_detail,
+              **asset_detail, **shot_detail}
     if variant is not None:
         detail["variant_key"] = variant.variant_key
         detail["arrival_state"] = variant.arrival_state

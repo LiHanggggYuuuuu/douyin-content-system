@@ -364,6 +364,9 @@ class EligibilityRequest(BaseModel):
     #: 本次任务**实际用到的素材** id（T21 / 主 PRD §9：reference 永不进生产候选、
     #: 素材就绪门槛含"身份确认"与"允许用途确认"）。传了就强制判定。
     used_asset_ids: list[str] = Field(default_factory=list)
+    #: 本次任务**实际用到的镜头** id（T21「低质片保留但不可静默当合格」/ §10 硬过滤
+    #: 「已就绪、没有排除区间」）。传了就强制判定 —— 排除区间与未处理质量问题都阻断。
+    used_shot_ids: list[str] = Field(default_factory=list)
 
 
 @router.post("/eligibility/check")
@@ -391,7 +394,8 @@ def check_eligibility(payload: EligibilityRequest) -> dict[str, Any]:
             db, _reader(), product, checkpoint=payload.checkpoint,
             variant=variant, required_fact_fields=payload.required_fact_fields,
             used_variant_ids=payload.used_variant_ids,
-            used_asset_ids=payload.used_asset_ids)
+            used_asset_ids=payload.used_asset_ids,
+            used_shot_ids=payload.used_shot_ids)
         db.commit()
         out = result.as_dict()
         out["ok"] = result.allowed

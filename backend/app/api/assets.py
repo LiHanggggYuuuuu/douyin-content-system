@@ -222,17 +222,32 @@ def list_assets(
     max_duration: float | None = None, aspect: str = "",
     starred: bool | None = None, folder_id: int | None = None,
     min_upload_time: str = "", max_upload_time: str = "",
+    rights_scope: str = "", identity_state: str = "",
+    production_ready: bool | None = None,
     page: int = 1, page_size: int = 24,
     db: Session = Depends(get_db),
 ):
+    """素材库列表。
+
+    P5 批次 6：新增 ``rights_scope`` / ``identity_state`` / ``production_ready``
+    三个筛选维（主 PRD §9 就绪门槛）。**``production_ready`` 默认不过滤** ——
+    浏览要能看到全部，传 ``production_ready=true`` 才只出**生产候选**。
+    每条素材都带 ``readiness`` 明细（缺哪一项写哪一项）。
+    """
     tag_list = [t.strip() for t in tags.split(",") if t.strip()]
-    data = retrieval.search_assets(
-        db, keyword=keyword, tags=tag_list, layer=layer or None,
-        status=status or None, min_duration=min_duration, max_duration=max_duration,
-        aspect=aspect or None, starred=starred, folder_id=folder_id,
-        min_upload_time=min_upload_time or None, max_upload_time=max_upload_time or None,
-        page=page, page_size=page_size,
-    )
+    try:
+        data = retrieval.search_assets(
+            db, keyword=keyword, tags=tag_list, layer=layer or None,
+            status=status or None, min_duration=min_duration, max_duration=max_duration,
+            aspect=aspect or None, starred=starred, folder_id=folder_id,
+            min_upload_time=min_upload_time or None, max_upload_time=max_upload_time or None,
+            rights_scope=rights_scope or None, identity_state=identity_state or None,
+            production_ready=production_ready,
+            page=page, page_size=page_size,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, detail={
+            "code": "INVALID_FILTER", "message": str(exc)})
     return {"ok": True, "data": data}
 
 

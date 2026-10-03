@@ -59,6 +59,11 @@ IDENTITY_UNASSIGNED = "UNASSIGNED"
 #: 主 PRD §9「reference绝不进入生产候选」
 PRODUCTION_FORBIDDEN_RIGHTS = frozenset({"reference"})
 
+#: 能进入生产候选的权利类型 —— 是上面那个集合的**补集**（此处 = self_shot / licensed）。
+#: 刻意由两个集合相减得出，不另写一份字面量：否则将来加一类权利时会漏改一处、
+#: 于是"允许"与"禁止"两份清单悄悄打架。
+ALLOWED_PRODUCTION_RIGHTS = frozenset(RIGHTS_SCOPES - PRODUCTION_FORBIDDEN_RIGHTS)
+
 HASH_ALGO = "sha256"
 _CHUNK = 1024 * 1024
 
@@ -371,6 +376,197 @@ def validate_rights_scope(value: str | None) -> str | None:
             f"允许值：{sorted(RIGHTS_SCOPES)}；无法确认请留空（记 NULL）",
         )
     return text
+
+
+# =================================================================== 素材就绪门槛
+# 主 PRD §9 原文：
+#   「素材就绪门槛：**文件可读、身份确认、允许用途确认、可用时间区间非空、
+#     关键质量问题已处理**。产品事实或规格变化时只标记相关镜头需复核，不删除素材。」
+#
+# 这一节把上面五条落成**一个可判定、可复算、可证伪**的函数。它此前**没有落点** ——
+# 同一个门槛在 `check_assets_for_production`（服务层）、`source_eligibility`（门控）、
+# 素材列表（界面）三处各写一半，等于"三处口径、无人对账"。
+# 并且 §10 的硬过滤第一条「**非参考素材**」、主 PRD §9「reference绝不进入生产候选」
+# 与「已就绪、没有排除区间」，都落在这里。
+
+#: 就绪门槛的五项（顺序即主 PRD §9 的原文顺序）
+READINESS_FILE = "file_readable"
+READINESS_IDENTITY = "identity_confirmed"
+READINESS_RIGHTS = "rights_confirmed"
+READINESS_INTERVAL = "time_interval_present"
+READINESS_QUALITY = "quality_handled"
+READINESS_ITEMS = (
+    READINESS_FILE, READINESS_IDENTITY, READINESS_RIGHTS,
+    READINESS_INTERVAL, READINESS_QUALITY,
+)
+
+#: 每一项"不满足"时给人看的一句人话（界面直接显示，不暴露内部字段名）
+READINESS_LABELS = {
+    READINESS_FILE: "文件不可读",
+    READINESS_IDENTITY: "商品身份未确认",
+    READINESS_RIGHTS: "允许用途未确认",
+    READINESS_INTERVAL: "没有可用的时间区间",
+    READINESS_QUALITY: "存在未处理的质量问题",
+}
+
+
+@dataclass(frozen=True)
+class AssetReadiness:
+    """一条素材是否够上生产（主 PRD §9「素材就绪门槛」五条）。
+
+    ``items`` 是**逐项的真假**，不是分数 —— 与 §9「不把单一阈值当最终观感评分」
+    同一纪律：少哪一项就报哪一项，别折算成一个"就绪度 80%"让下游去猜。
+    """
+
+    ready: bool
+    items: dict[str, bool]
+    missing: tuple[str, ...] = ()
+    detail: dict[str, Any] = field(default_factory=dict)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "ready": self.ready,
+            "items": dict(self.items),
+            "missing": list(self.missing),
+            "missing_labels": [READINESS_LABELS[k] for k in self.missing],
+            "detail": self.detail,
+        }
+
+
+def _shot_pool(shots: Iterable[Any]) -> tuple[list[Any], list[Any]]:
+    """把镜头分成（可用的 / 未处理的）。
+
+    - **可用** = 没被排除、且区间非倒置（DB 有 CHECK，这里再判一次是因为调用方
+      可能传进来还没落库的对象）。
+    - **未处理** = ``NEEDS_REVIEW``（探测到了 WARNING/BLOCKING 信号，或探测本身没跑成）。
+      ``EXCLUDED`` **不算未处理** —— 排除是**人做过的处理动作**（主 PRD §9
+      「用户可确认可用区间或排除区间」），已处理过的不该继续挡路。
+    """
+    usable: list[Any] = []
+    pending: list[Any] = []
+    for s in shots:
+        status = getattr(s, "status", None)
+        if status == SHOT_NEEDS_REVIEW:
+            pending.append(s)
+        if status != SHOT_EXCLUDED and int(s.end_ms) > int(s.start_ms):
+            usable.append(s)
+    return usable, pending
+
+
+def _derive_readiness(
+    asset: Any, *, identity: str, shots: Iterable[Any], check_file: bool,
+) -> AssetReadiness:
+    path = getattr(asset, "file_path", None) or ""
+    if not path:
+        file_readable = False
+    elif check_file:
+        file_readable = Path(path).is_file()
+    else:
+        # 只看"有没有记路径"，不碰文件系统。供**纯库上下文**使用（例如还没落盘的
+        # 测试夹具），此时如实把 fact 标成"未探"而不是假装读过了。
+        file_readable = True
+
+    rights = getattr(asset, "rights_scope", None)
+    rights_ok = rights in ALLOWED_PRODUCTION_RIGHTS
+
+    all_shots = list(shots)
+    usable, pending = _shot_pool(all_shots)
+    interval_ok = bool(usable)
+    quality_ok = bool(all_shots) and not pending
+
+    items = {
+        READINESS_FILE: bool(file_readable),
+        READINESS_IDENTITY: identity == IDENTITY_CONFIRMED,
+        READINESS_RIGHTS: bool(rights_ok),
+        READINESS_INTERVAL: interval_ok,
+        READINESS_QUALITY: bool(quality_ok),
+    }
+    missing = tuple(k for k in READINESS_ITEMS if not items[k])
+    detail = {
+        "asset_id": getattr(asset, "id", None),
+        "file_path": path or None,
+        "file_checked": bool(check_file),
+        "identity_state": identity,
+        "rights_scope": rights,
+        "usable_shot_count": len(usable),
+        "pending_quality_shot_count": len(pending),
+    }
+    return AssetReadiness(ready=not missing, items=items, missing=missing, detail=detail)
+
+
+def assess_asset_readiness(
+    db, asset: Any, *, check_file: bool = True,
+) -> AssetReadiness:
+    """单条素材的就绪门槛（主 PRD §9）。
+
+    ``check_file=True``（默认）会**真的探一次文件系统** —— "文件可读"这一条
+    只有真读了才算数；``check_file=False`` 只判"有没有记路径"，供纯库上下文。
+    """
+    shots = list_shots(db, asset.id)
+    return _derive_readiness(
+        asset, identity=identity_state(db, asset.id), shots=shots, check_file=check_file)
+
+
+def assess_assets_readiness(
+    db, assets: Iterable[Any], *, check_file: bool = True,
+) -> dict[int, AssetReadiness]:
+    """批量版（列表用）。**两条批量查询**取齐身份与镜头，避免每条素材各查两次。"""
+    rows = list(assets)
+    ids = [a.id for a in rows]
+    out: dict[int, AssetReadiness] = {}
+    if not ids:
+        return out
+
+    from ..models import AssetShot
+
+    statuses: dict[int, set[str]] = {}
+    for aid, st in (db.query(AssetProduct.asset_id, AssetProduct.identity_status)
+                    .filter(AssetProduct.asset_id.in_(ids)).all()):
+        statuses.setdefault(aid, set()).add(st)
+
+    shots_by_asset: dict[int, list[Any]] = {}
+    for shot in (db.query(AssetShot)
+                 .filter(AssetShot.asset_id.in_(ids))
+                 .order_by(AssetShot.asset_id.asc(),
+                           AssetShot.start_ms.asc(), AssetShot.id.asc())
+                 .all()):
+        shots_by_asset.setdefault(shot.asset_id, []).append(shot)
+
+    for asset in rows:
+        known = statuses.get(asset.id, set())
+        if IDENTITY_CONFIRMED in known:
+            identity = IDENTITY_CONFIRMED
+        elif known:
+            identity = IDENTITY_CANDIDATE
+        else:
+            identity = IDENTITY_UNASSIGNED
+        out[asset.id] = _derive_readiness(
+            asset, identity=identity, shots=shots_by_asset.get(asset.id, []),
+            check_file=check_file)
+    return out
+
+
+def production_candidate_ids(db, asset_ids: Iterable[int]) -> list[int]:
+    """从一批素材里挑出**够上生产**的那些 id（保序）。
+
+    与 ``check_assets_for_production`` 的分工：那个回答"能不能"，这个回答"有哪些能"。
+    检索/选材要的是后者 —— 它不该因为池子里混进一条参考素材就整批拒绝。
+    """
+    ordered: list[int] = []
+    for raw in asset_ids:
+        if raw not in (None, ""):
+            try:
+                aid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if aid not in ordered:
+                ordered.append(aid)
+    if not ordered:
+        return []
+    assets = {a.id: a for a in db.query(Asset).filter(Asset.id.in_(ordered)).all()}
+    readiness = assess_assets_readiness(db, assets.values())
+    return [aid for aid in ordered
+            if aid in assets and readiness[aid].ready]
 
 
 # =================================================================== 镜头层
@@ -1087,9 +1283,108 @@ def assert_shot_ready_for_production(shot: Any) -> None:
             "先在素材库里确认该区间可用或已排除；低质镜头不得静默当合格")
 
 
+@dataclass(frozen=True)
+class ShotProductionDecision:
+    """一组镜头能否进入生产。``ok=False`` 时 ``code`` 指出**首类**原因。"""
+
+    ok: bool
+    code: str | None = None
+    message: str = ""
+    ui_action: str = ""
+    offending: tuple[str, ...] = ()
+    detail: dict[str, Any] = field(default_factory=dict)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok, "code": self.code, "message": self.message,
+            "ui_action": self.ui_action, "offending": list(self.offending),
+            "detail": self.detail,
+        }
+
+
+def check_shots_for_production(
+    db, shot_ids: Iterable[int | str],
+) -> ShotProductionDecision:
+    """核验一组镜头能否进入生产（主 PRD §9 / §10 硬过滤「已就绪、没有排除区间」；
+
+    T21「低质片保留但不可静默当合格」）。
+
+    检查按**优先级**返回第一类非空的：
+    1. ``SHOT_NOT_FOUND`` —— 镜头不存在（**不跳过**：跳过等于把一条凭空消失的
+       镜头当成"没用到"）。
+    2. ``SHOT_EXCLUDED`` —— 人已把这条区间排除（主 PRD §9「用户可…排除区间」）。
+    3. ``SHOT_NOT_READY`` —— 状态不是 ``READY``（探测到质量信号、或探测没跑成）。
+
+    ⚠️ 这三条**全部**通过 ``assert_shot_ready_for_production`` 判定 —— 不另写一份口径。
+    那个函数此前是"留好的钩子、全库零调用点"，本函数是它的**第一个真实调用者**
+    （再由 ``source_eligibility`` 步骤 8.7 接进生产门控）。
+    """
+    ordered: list[str] = []
+    for raw in shot_ids:
+        if raw in (None, ""):
+            continue
+        key = str(raw)
+        if key not in ordered:
+            ordered.append(key)
+
+    if not ordered:
+        return ShotProductionDecision(ok=True, detail={"checked": 0})
+
+    missing: list[str] = []
+    excluded: list[str] = []
+    not_ready: list[str] = []
+    facts: dict[str, dict] = {}
+
+    from ..models import AssetShot
+
+    for sid in ordered:
+        shot = db.get(AssetShot, sid)
+        if shot is None:
+            missing.append(sid)
+            facts[sid] = {"exists": False}
+            continue
+        facts[sid] = {
+            "exists": True, "asset_id": shot.asset_id, "status": shot.status,
+            "start_ms": shot.start_ms, "end_ms": shot.end_ms,
+            "worst_severity": ((shot.quality or {}).get("summary") or {}).get("worst_severity"),
+        }
+        if shot.status == SHOT_EXCLUDED:
+            excluded.append(sid)
+            continue
+        try:
+            assert_shot_ready_for_production(shot)
+        except AssetIndexError as exc:
+            not_ready.append(sid)
+            facts[sid]["reason_code"] = exc.code
+
+    detail = {"checked": len(ordered), "shots": facts}
+    if missing:
+        return ShotProductionDecision(
+            ok=False, code="SHOT_NOT_FOUND",
+            message="以下镜头不存在：" + "、".join(missing),
+            ui_action="刷新素材库后重选；不要用已删除的镜头继续生产",
+            offending=tuple(missing), detail=detail)
+    if excluded:
+        return ShotProductionDecision(
+            ok=False, code="SHOT_EXCLUDED",
+            message="以下镜头已被排除，不可用于生产：" + "、".join(excluded),
+            ui_action="在素材库里改用可用区间，或换一个镜头",
+            offending=tuple(excluded), detail=detail)
+    if not_ready:
+        return ShotProductionDecision(
+            ok=False, code="SHOT_NOT_READY",
+            message="以下镜头尚未就绪（低质信号未处理或探测未跑成）：" + "、".join(not_ready),
+            ui_action="先在素材库里确认该区间可用或已排除；低质镜头不得静默当合格",
+            offending=tuple(not_ready), detail=detail)
+
+    return ShotProductionDecision(ok=True, detail=detail)
+
+
 __all__ = [
+    "ALLOWED_PRODUCTION_RIGHTS",
     "AssetIndexError",
     "AssetProductionDecision",
+    "AssetReadiness",
     "AUDIO_CLIPPING_MAX_DB",
     "BLUR_ANALYSIS_WIDTH",
     "BLUR_LAPLACIAN_VAR_WARN",
@@ -1104,6 +1399,13 @@ __all__ = [
     "MIN_EVENT_MS",
     "PRODUCTION_FORBIDDEN_RIGHTS",
     "QUALITY_KINDS",
+    "READINESS_FILE",
+    "READINESS_IDENTITY",
+    "READINESS_INTERVAL",
+    "READINESS_ITEMS",
+    "READINESS_LABELS",
+    "READINESS_QUALITY",
+    "READINESS_RIGHTS",
     "RIGHTS_SCOPES",
     "SEV_BLOCKING",
     "SEV_INFO",
@@ -1115,9 +1417,13 @@ __all__ = [
     "QualitySignal",
     "ShotDraft",
     "ShotPlan",
+    "ShotProductionDecision",
     "assert_shot_ready_for_production",
     "assert_variants_exist",
+    "assess_asset_readiness",
+    "assess_assets_readiness",
     "check_assets_for_production",
+    "check_shots_for_production",
     "compute_content_hash",
     "confirm_binding",
     "declare_candidates",
@@ -1128,6 +1434,7 @@ __all__ = [
     "list_shots",
     "map_transcripts_to_shots",
     "plan_shots",
+    "production_candidate_ids",
     "replace_shots_for_asset",
     "unbind_binding",
     "update_shot",
