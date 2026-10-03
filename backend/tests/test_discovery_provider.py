@@ -54,6 +54,7 @@ from app.services.discovery.bridge import (
     first_payload,
     navigation_plan,
     payload_is_nonempty,
+    transport_fetch_called,
 )
 
 
@@ -1063,6 +1064,120 @@ def test_transport_facts_are_recorded_and_never_invented():
     # 观测读拿不到 ⇒ 不写这个键（凭空造事实比不写更糟）
     blind = _collect_with([pending_rec], watch="THREW:boom")
     assert "transport" not in blind.extra, blind.extra
+
+
+def test_transport_fetch_called_is_three_state():
+    """``fetch_called`` 必须是**三态**：True / False / None（取不到）。
+
+    把 ``None`` 并进 ``False`` = 把"我没看到"说成"没有发生"，
+    正是"看不清 ≠ 没做"那条铁律的反面。非布尔值也**不许**强转。
+    """
+    assert transport_fetch_called(None) is None
+    assert transport_fetch_called("THREW:boom") is None
+    assert transport_fetch_called({}) is None
+    assert transport_fetch_called({"meta": {}}) is None
+    assert transport_fetch_called({"meta": {"fetch_called": False}}) is False
+    assert transport_fetch_called({"meta": {"fetch_called": True}}) is True
+    # 非布尔不许强转（1 / "yes" 都不是"证据"）
+    assert transport_fetch_called({"meta": {"fetch_called": 1}}) is None
+    assert transport_fetch_called({"meta": {"fetch_called": "yes"}}) is None
+
+
+def _pending_watch(*, fetch_called=None, pending_ms=22000, states=()):
+    import json as _json
+
+    meta = {"started_at": 1, "timeout_ms": 20000, "states": list(states),
+            "pending_ms": pending_ms}
+    if fetch_called is not None:
+        meta["fetch_called"] = fetch_called
+    return _json.dumps({"probe_id": "p0", "path": "/x/", "meta": meta,
+                        "sw_controlled": False})
+
+
+def test_pending_note_separates_request_never_sent_from_hung():
+    """⚠️ 2026-10-03 实测缺口：``pending`` 里两种成因**排查方向相反**，结论却逐字相同。
+
+    ①「请求压根没发出」—— 脚本 / CSP / 页内执行错误；
+    ②「发出去了被挂住」—— 网络 / 风控 / Service Worker。
+
+    旧实现对两者都写"既无响应、也无异常"：在①的情形下这句**与事实相反**
+    （压根没有请求可响应），而且把排查方向指向网络。判据只有页内 ``fetch_called``。
+    """
+    import json as _json
+
+    rec = _json.dumps({"dcc_read": "record", "record": {"state": STATE_PENDING}})
+
+    never_sent = _collect_with([rec, rec], watch=_pending_watch(fetch_called=False))
+    hung = _collect_with([rec, rec], watch=_pending_watch(fetch_called=True))
+
+    # 两者在 state / never_appeared 上**完全不可分** —— 判别只能靠结论与传输事实
+    assert never_sent.state == hung.state == STATE_PENDING
+    assert never_sent.extra["never_appeared"] is False
+    assert hung.extra["never_appeared"] is False
+
+    assert never_sent.extra["note"] != hung.extra["note"], "两种成因的结论必须不同"
+    assert "从未发出" in never_sent.extra["note"], never_sent.extra["note"]
+    assert "无响应" not in never_sent.extra["note"], (
+        "请求压根没发出时不许写『无响应』—— 没有请求可响应")
+    assert "已发出" in hung.extra["note"], hung.extra["note"]
+    assert never_sent.extra["transport"]["meta"]["fetch_called"] is False
+    assert hung.extra["transport"]["meta"]["fetch_called"] is True
+
+    # 反向对照（判别力**只**来自 fetch_called）：把 fetch_called 钉住，
+    # 其余字段全改（挂住时长、状态线都不同）⇒ 结论必须**逐字相同**。
+    a = _collect_with([rec, rec], watch=_pending_watch(
+        fetch_called=True, pending_ms=1000, states=["started@0"]))
+    b = _collect_with([rec, rec], watch=_pending_watch(
+        fetch_called=True, pending_ms=999999, states=["started@0", "x@1"]))
+    assert a.extra["note"] == b.extra["note"], "结论不许被无关字段带走"
+
+    # 观测读拿不到 ⇒ 两个方向都不许声称，必须明写"无法判定"
+    blind = _collect_with([rec, rec], watch="THREW:boom")
+    assert "无法判定" in blind.extra["note"], blind.extra["note"]
+    assert "从未发出" not in blind.extra["note"]
+    assert "已发出" not in blind.extra["note"]
+    assert "transport" not in blind.extra
+
+
+def test_pending_diagnosis_detail_never_claims_the_request_was_sent():
+    """``_record_diagnosis`` 的契约是"**只摆事实、不下结论**"，pending 时更不许写死"已发起"。
+
+    旧文案 ``记录未落定：探针已发起，读取窗口内既无响应也无异常`` 在
+    ``fetch_called=False`` 时是一句**假事实**。三条分支必须与 ``fetch_called`` 三态一致。
+    """
+    from app.services.discovery.douyin import _record_diagnosis
+
+    spec = ProbeSpec(
+        probe_id="p0", path="/aweme/v1/web/general/search/single/",
+        params={}, capability=DiscoveryCapability.SEARCH)
+
+    def _rec(fetch_called):
+        transport = None
+        if fetch_called is not None:
+            transport = {"meta": {"fetch_called": fetch_called}}
+        return BridgeRecord(probe_id="p0", state=STATE_PENDING,
+                            extra={"read_attempts_used": 9, "transport": transport})
+
+    never_sent = _record_diagnosis(_rec(False), spec)
+    hung = _record_diagnosis(_rec(True), spec)
+    blind = _record_diagnosis(_rec(None), spec)
+
+    assert "探针已发起" not in never_sent["detail"], never_sent["detail"]
+    assert "未被调用" in never_sent["detail"], never_sent["detail"]
+    assert "无响应" not in never_sent["detail"], never_sent["detail"]
+    assert "已调用" in hung["detail"], hung["detail"]
+    assert "无法判定" in blind["detail"], blind["detail"]
+    # 三态必须两两不同，否则等于没分
+    assert len({never_sent["detail"], hung["detail"], blind["detail"]}) == 3
+    for d in (never_sent, hung, blind):
+        assert "未落定" in d["detail"], d["detail"]  # 仍要认得是"未落定"
+        assert d["state"] == STATE_PENDING, d
+    assert never_sent["transport"]["meta"]["fetch_called"] is False
+    assert blind["transport"] is None
+
+    # 反向锚点：真成功时不产生诊断（否则上面几条可靠"无条件写诊断"蒙过去）
+    assert _record_diagnosis(
+        BridgeRecord(probe_id="p0", state=STATE_DONE), spec) is None
 
 
 def test_sweep_rounds_read_every_probe_after_all_starts():

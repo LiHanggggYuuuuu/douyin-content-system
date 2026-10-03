@@ -1914,10 +1914,35 @@ class AgentBrowserBridge:
                 break
 
         never_appeared = absent_kind is not None and not appeared
+
+        # 页内传输事实（不发请求、不导航，只观察）。取不到就不编。
+        # ⚠️ 必须在**构造结论之前**取：下面「未落定」的文案要用它里面的 ``fetch_called``
+        # 来分开两种排查方向相反的成因。
+        transport: dict[str, Any] | None = None
+        if watch_index is not None and 0 <= watch_index < len(results):
+            cand = _maybe_json(_unwrap(results[watch_index]))
+            if isinstance(cand, Mapping):
+                transport = dict(cand)
+        fetch_called = transport_fetch_called(transport)
+
         note: str | None = None
         if rec is None:
             if appeared:
-                note = "记录存在但读取窗口内未落定（既无响应、也无异常）"
+                # ⚠️ 2026-10-03：「记录存在但未落定」的两种成因**排查方向相反** ——
+                # ①请求压根没发出（脚本 / CSP / 页内执行错误）②发出去了被挂住
+                # （网络 / 风控 / Service Worker）。旧文案一律写"既无响应"，
+                # 在①的情形下**与事实相反**（压根没有请求可响应），把读者指向网络。
+                # 判据只能取页内 ``fetch_called``；观测读拿不到就如实说"无法判定"，
+                # **绝不替它挑一个**（拿不到 ≠ 没有）。
+                if fetch_called is False:
+                    note = ("记录未落定：请求从未发出（页内 fetch 未被调用） —— "
+                            "方向是探针脚本 / CSP / 页内执行错误，不是网络")
+                elif fetch_called is True:
+                    note = ("记录未落定：请求已发出但窗口内无响应、无异常 —— "
+                            "方向是网络 / 风控 / Service Worker")
+                else:
+                    note = ("记录未落定：页内观测读不可用，"
+                            "无法判定 fetch 是否被调用过（不替它挑一种成因）")
             elif never_appeared:
                 note = f"页内从未出现该记录（{absent_kind}）：探针脚本没有写入任何结果"
             else:
@@ -1928,13 +1953,6 @@ class AgentBrowserBridge:
             resolved_by = None
         else:
             resolved_by = "primary" if hit_index < primary_reads else "sweep"
-
-        # 页内传输事实（不发请求、不导航，只观察）。取不到就不编。
-        transport: dict[str, Any] | None = None
-        if watch_index is not None and 0 <= watch_index < len(results):
-            cand = _maybe_json(_unwrap(results[watch_index]))
-            if isinstance(cand, Mapping):
-                transport = dict(cand)
 
         return BridgeRecord(
             probe_id=spec.probe_id,
@@ -1998,6 +2016,25 @@ def _read_payload(payload: Any) -> tuple[str, Mapping[str, Any] | None]:
     if kind in ("no-record", "no-store"):
         return str(kind), None
     return "record", payload
+
+
+def transport_fetch_called(transport: Any) -> bool | None:
+    """从页内传输事实里读 ``fetch_called`` —— 「请求到底发出去没有」。
+
+    - ``True``：``fetch`` 被调用过（记录建了才调；见 :func:`_probe_start_js`）；
+    - ``False``：记录建了但 ``fetch`` **没被调用** —— 请求压根没发出；
+    - ``None``：观测读拿不到（``watch_index`` 缺失 / 抛错 / 形状不对）⇒ **不编**。
+
+    这三个值必须保持三态：把 ``None`` 并进 ``False`` 会把"我没看到"说成
+    "没有发生"，正是本项目明令禁止的那类推断（"看不清" ≠ "没做"）。
+    """
+    if not isinstance(transport, Mapping):
+        return None
+    meta = transport.get("meta")
+    if not isinstance(meta, Mapping):
+        return None
+    flag = meta.get("fetch_called")
+    return flag if isinstance(flag, bool) else None
 
 
 def bridge_is_fixture(bridge: PageBridge) -> bool:

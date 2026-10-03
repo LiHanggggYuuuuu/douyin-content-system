@@ -38,6 +38,7 @@ from .bridge import (
     PageBridge,
     ProbeSpec,
     classify_record,
+    transport_fetch_called,
 )
 from .contracts import (
     CapabilityHealth,
@@ -304,11 +305,26 @@ def _record_diagnosis(
         # ⚠️ 2026-10-02：``pending`` 的 ``detail`` 原来是空的，于是"没落定"这句
         # 结论**没有可证伪的内容**。这里按**未落定的种类**写清楚，并附页内传输
         # 事实（``transport``）—— 请求到底发出去没有、挂了多久、状态迁移到哪一步。
+        #
+        # ⚠️ 2026-10-03 订正：本分支原来一律写"**探针已发起**，读取窗口内既无响应
+        # 也无异常"。而这句在 ``fetch_called=False`` 时**与事实相反**（压根没有
+        # 请求可响应），把排查方向指向网络，正好与"请求没发出"（脚本 / CSP / 页内
+        # 执行错误）相反。本函数的契约是"**只摆事实、不下结论**"，所以这里只在
+        # 事实**存在**时才写它；观测读拿不到就明写"无法判定"，**不替它挑一种**。
         if record.extra.get("never_appeared"):
             detail = ("页内从未出现该记录：探针脚本没有写入任何结果"
                       "（fetch 可能压根没被执行）")
         else:
-            detail = "记录未落定：探针已发起，读取窗口内既无响应也无异常"
+            fetch_called = transport_fetch_called(record.extra.get("transport"))
+            if fetch_called is False:
+                detail = ("记录未落定：页内 fetch 未被调用（请求从未发出）—— "
+                          "方向是探针脚本 / CSP / 页内执行错误，不是网络")
+            elif fetch_called is True:
+                detail = ("记录未落定：fetch 已调用，读取窗口内既无响应也无异常"
+                          "（网络 / 风控 / Service Worker）")
+            else:
+                detail = ("记录未落定：页内观测读不可用，"
+                          "无法判定 fetch 是否被调用过（不替它挑一种成因）")
     return {
         "state": record.state,
         "detail": detail,
