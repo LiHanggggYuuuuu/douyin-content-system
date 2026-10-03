@@ -1633,7 +1633,11 @@ class AgentBrowserBridge:
         一个旁证字段就能冒充结论。
 
         * ``first-seen``：没有上一轮指纹（第一次跑，或指纹文件被清掉）；
-        * ``same``：四项判据一项都没变；
+        * ``same``：**所有 hard 判据都真的比过、且一项都没变**。为什么要求"全比过"
+          而不是"比过一条就行"：单条硬判据**单独成立也不足以代表"还是同一个"** ——
+          2026-10-02 20:29 实测过 `daemon_pid` 没变而进程树被换（铁律 13 的反例）。
+          （本条 2026-10-03 被自己踩到一次：先写成"≥1 条硬判据可比"，同一晚的对照 D
+          立刻证明它太松 —— `daemon_pid` 可比且相同、另外两条取不到，就给出了 `same`。）
         * ``suspect-change``：**只有 soft 判据变了**（实际上就是 ``launch_hash``
           单独变化）⇒ 有变化信号、但**没有一条能证伪的硬判据**，因此**不足以断定
           实例被换**。此时 ``review_required=True``，正确动作是**复用前先做一次
@@ -1641,11 +1645,29 @@ class AgentBrowserBridge:
           重开会把人工验证过的登录态一起丢掉。
         * ``new-instance``：**至少一条 hard 判据成立**（``profile_digest`` /
           ``daemon_pid`` / ``profile_cdp_alive`` 由可连转拒连）；
-        * ``unknown``：指纹文件在但读不出来（损坏/半截写入）。**不抛异常** ——
+        * ``unknown``：上一轮指纹读不出来 / 缺字段（半截写入），**或有 hard 判据没能比过**
+          （见下一条）。**不抛异常** ——
           "取证辅助文件坏了"不该让整轮跑不动；但必须如实标成未知，不许默认成
           "没变"（那会把一次真实的实例替换静默吞掉），也不许默认成"变了"。
 
-        ``needs_relogin`` 只在**换了实例、且当前 profile 里没有抖音登录态**时为
+        **三态：取不到值 ≠ 变了**（2026-10-03 真实环境实测）
+        ---------------------------------------------------
+        任一侧取不到值的判据**不进** ``changed_items``，而是进
+        ``uncomparable_items``。最典型的现场是**只读审计**（本进程没有 launch 过
+        浏览器）：``launch_hash`` 只在本进程 launch 之后才有值 ⇒ 恒为 ``None``；
+        若把 ``None`` 当"变了"，**每一次只读审计都会报变化** ⇒ ``suspect-change``
+        成了恒真信号，而恒真的判据查不出缺陷、只会训练人忽略红色。
+        实测那一幕：实例明明活着（守护进程 10308 存活、``chrome.exe`` 14 个进程、
+        端口 61777 可连、profile 摘要与 target 主机全同），唯一差异就是
+        ``launch_hash: 14778159747551229877 → None``。
+
+        ``needs_relogin`` 同样是**三态**（``True`` / ``False`` / ``None``=无法判定）：
+        只有"实例已换 **且** profile 里**确认为无**登录态"才为 ``True``。
+        ``None``（登录态**读不出来**，例如 Chrome 正持有 Cookies 库）**不折算**成
+        ``True`` —— ``profile_has_douyin_session()`` 的文档写的是"``None`` 一律按'有'
+        处理"，两处必须用同一个约定。理由永远写在 ``needs_relogin_why`` 里。
+
+        ``needs_relogin`` 只在**换了实例、且当前 profile 里确认为没有抖音登录态**时为
         ``True``：那种情况下窗口开出来就是**未登录**的，后续任何取数失败都不该被
         归因成风控/网络。⚠️ "换了一批进程树"与"要重新登录"是**两件事**：固定
         profile 里的登录态能活过实例更替，所以换树不必然要重扫。
@@ -1677,6 +1699,7 @@ class AgentBrowserBridge:
         # 事实层：**哪几项变了**，逐条带权重。事实与结论分开写，是为了让
         # "一个旁证字段冒充结论"这件事在证据里**看得见**（2026-10-03 假阳性）。
         changed_items: list[dict[str, Any]] = []
+        uncomparable_items: list[dict[str, Any]] = []
         if broken:
             verdict = "unknown"
             reasons.append(broken_detail or
@@ -1686,25 +1709,57 @@ class AgentBrowserBridge:
             verdict = "first-seen"
             reasons.append("没有上一轮的实例指纹（首次记录）")
         else:
+            # ⚠️ **三态**：任一侧取不到值 ⇒ 这是"**无法比较**"，**不是**"变了"。
+            # 最典型的现场是**只读审计**（本轮进程没有 launch 过浏览器）：
+            # `launch_hash` 只在本进程 launch 之后才有值（它来自 batch 结果）⇒ 恒为 `None`；
+            # 若把 `None` 当"变了"，**每一次只读审计都会报变化** ⇒ `suspect-change`
+            # 变成恒真信号 —— 而恒真的判据查不出缺陷，只会训练人忽略红色。
+            # 2026-10-03 实测：实例明明活着（守护进程 10308 存活、chrome 14 个进程、
+            # 端口 61777 可连、profile 摘要与 target 主机全同），判定却是
+            # `suspect-change`，唯一差异就是 `launch_hash: 14778159747551229877 → None`。
+            comparable_hard = 0
             for key, weight, label in _CONTINUITY_CHECKS:
                 pv, cv = prev.get(key), cur.get(key)
+                if pv is None or cv is None:
+                    uncomparable_items.append({
+                        "key": key, "weight": weight, "previous": pv, "current": cv,
+                        "why": "比较双方有一侧取不到值（本进程未 launch / 文件缺失）"
+                               "—— 无法比较，不折算成「变了」"})
+                    continue
+                if weight == "hard":
+                    comparable_hard += 1
                 if pv != cv:
                     changed_items.append({"key": key, "weight": weight,
                                           "label": label,
                                           "previous": pv, "current": cv})
             # 端口可连性不是简单的不等比较：``None`` 是"读不到"（未知），
             # 只有"上一轮确证可连 → 这一轮确证拒连"才算硬判据。
-            if (prev.get("profile_cdp_alive") is True
-                    and cur.get("profile_cdp_alive") is False):
+            p_cdp, c_cdp = (prev.get("profile_cdp_alive"),
+                            cur.get("profile_cdp_alive"))
+            if p_cdp is True and c_cdp is False:
+                comparable_hard += 1
                 changed_items.append({
                     "key": "profile_cdp_alive", "weight": "hard",
                     "label": "上一轮那个调试端口现在拒连（实例已不在）",
                     "previous": True, "current": False})
+            elif p_cdp is None or c_cdp is None:
+                uncomparable_items.append({
+                    "key": "profile_cdp_alive", "weight": "hard",
+                    "previous": p_cdp, "current": c_cdp,
+                    "why": "端口文件读不到（该 profile 从未启动过？）—— 无法比较"})
+            else:
+                comparable_hard += 1        # 两侧都是确证的布尔值，且不是 True→False
 
             hard = [it for it in changed_items if it["weight"] == "hard"]
             soft = [it for it in changed_items if it["weight"] == "soft"]
+            hard_uncomparable = [it for it in uncomparable_items
+                                 if it["weight"] == "hard"]
             for it in changed_items:
                 reasons.append(f"{it['label']}：{it['previous']} → {it['current']}")
+            for it in uncomparable_items:
+                reasons.append(
+                    f"⚠️ 无法比较：{it['key']}（{it['previous']} / {it['current']}）"
+                    "—— 不折算成变化")
 
             if hard:
                 verdict = "new-instance"
@@ -1714,21 +1769,64 @@ class AgentBrowserBridge:
                     "⚠️ 只有变化信号、没有一条能证伪的硬判据（profile / 守护进程 / "
                     "端口可连性）—— **不足以断定实例被换**；"
                     "复用这个窗口前先做一次只读探针，不要直接重开")
+            elif hard_uncomparable or comparable_hard == 0:
+                # "一致"这个结论必须建立在**硬判据全都比过**之上。少一条都不行 ——
+                # 因为单条硬判据**单独成立也不够**：2026-10-02 20:29 实测过
+                # `daemon_pid` 没变而进程树被换，所以"daemon_pid 相同"不能代表"还是同一个"。
+                # （2026-10-03 自己踩到：先写成"≥1 条硬判据可比"，对照 D 立刻证明它太松。）
+                verdict = "unknown"
+                if hard_uncomparable:
+                    reasons.append(
+                        f"⚠️ 有 {len(hard_uncomparable)} 条**硬判据**没能比过（"
+                        + "、".join(it["key"] for it in hard_uncomparable)
+                        + "）—— 硬判据没比全，就不许宣布「与上一轮一致」")
+                else:
+                    reasons.append(
+                        "⚠️ 没有任何一条**硬判据**可以比较（profile / 守护进程 / "
+                        "端口可连性全缺或读不到）—— 这是「不知道」，不是「一致」")
             else:
                 verdict = "same"
-                reasons.append("与上一轮完全一致")
+                last = f"与上一轮完全一致（可比硬判据 {comparable_hard} 条"
+                if uncomparable_items:
+                    last += f"，另有 {len(uncomparable_items)} 条无法比较"
+                reasons.append(last + "）")
+
+        # ``needs_relogin`` 三态：``True`` / ``False`` / **``None``（无法判定）**。
+        # 原来写的是 ``profile_session_present is not True`` ⇒ 把 ``None``（**读不出来**，
+        # 典型原因是 Chrome 正持有 Cookies 库）当成了"没有登录态" ⇒ 从**未知**里
+        # 挑了一种，而且与 ``profile_has_douyin_session()`` 自己的文档**正好相反**
+        # （它写着"``None`` 一律按'有'处理"）。同一字段在两处用相反的 ``None`` 约定，
+        # 是本项目最贵的那类错误。
+        session_state = cur.get("profile_session_present")
+        if verdict != "new-instance":
+            needs_relogin: bool | None = False
+            relogin_why = ("实例未被判定为已更换 ⇒ 本条不适用"
+                           if session_state is not True else
+                           "实例未被判定为已更换；profile 里也确认有登录态")
+        elif session_state is False:
+            needs_relogin = True
+            relogin_why = ("实例已换 + profile 里**确认为无**登录态 ⇒ 开出来就是未登录的；"
+                           "后续任何取数失败都不该被归因成风控/网络")
+        elif session_state is True:
+            needs_relogin = False
+            relogin_why = "实例已换，但登录态仍在**固定** profile 里 ⇒ 不必重扫"
+        else:
+            needs_relogin = None
+            relogin_why = ("实例已换，但 profile 登录态**读不出来**（`None`，Chrome 可能正"
+                           "持有 Cookies 库）⇒ **无法判定**，这里不替它挑一种；"
+                           "要确认请等浏览器退出后重读一次")
 
         out: dict[str, Any] = {
             "verdict": verdict,
             "reasons": reasons,
             "changed_items": changed_items,
+            # 记账面：取不到值的判据**单列**，免得"没法比"被读成"没变化"或"变了"
+            "uncomparable_items": uncomparable_items,
             "review_required": verdict == "suspect-change",
             "previous": prev,
             "current": cur,
-            "needs_relogin": bool(
-                verdict == "new-instance"
-                and cur.get("profile_session_present") is not True
-            ),
+            "needs_relogin": needs_relogin,
+            "needs_relogin_why": relogin_why,
         }
         self.instance_continuity = out
         if persist:

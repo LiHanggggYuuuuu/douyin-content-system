@@ -33,6 +33,15 @@
 ⚠️ 边界：这一节的**正/反向对照**是在**离线注入**的输入上做的（现场那组数原样抄进来），
 它证明的是**判据本身的判别力**，不是"下次真实运行一定会报对"。
 真实环境里的跨轮判别力另见 P3 报告 §8.19（已验 ``same`` 方向）与 §8.20。
+
+三态：取不到值 ≠ 变了（2026-10-03 真实环境实测）
+------------------------------------------------
+同一天的**只读跨轮审计**又暴露一条：`launch_hash` 只在**本进程 launch 过**之后才有值
+（它来自 batch 结果）⇒ 任何"没开浏览器"的审计里它恒为 `None`；若把 `None` 当"变了"，
+**每一次只读审计都会报变化** ⇒ `suspect-change` 成为恒真信号（恒真的判据只会训练人忽略红色）。
+所以：任一侧取不到值的判据进 `uncomparable_items`、**不进** `changed_items`；
+`same` 还额外要求"至少比过一条 hard 判据"，一条都没比过 ⇒ `unknown`。
+`needs_relogin` 同理是三态（`None` = 登录态读不出来 ⇒ 无法判定）。
 """
 from __future__ import annotations
 
@@ -181,7 +190,10 @@ def test_first_seen_then_same_and_state_written(tmp_path, monkeypatch):
     second = b.check_instance_continuity()
     assert second["verdict"] == "same"
     assert second["needs_relogin"] is False
-    assert second["reasons"] == ["与上一轮完全一致"]
+    # ⚠️ 不写死条数：判据表以后会变，写死就会"烂了还没信号"（断言改成从结论里读）
+    assert second["reasons"][0].startswith("与上一轮完全一致")
+    assert "可比硬判据" in second["reasons"][0]
+    assert second["uncomparable_items"] == []      # 两侧都齐 ⇒ 没有"无法比较"项
 
 
 def test_negative_control_only_timestamp_differs_is_still_same(tmp_path, monkeypatch):
@@ -199,7 +211,7 @@ def test_negative_control_only_timestamp_differs_is_still_same(tmp_path, monkeyp
     res = b.check_instance_continuity()
     assert res["previous"]["at"] != res["current"]["at"]   # 前提：确实只差时间戳
     assert res["verdict"] == "same"
-    assert res["reasons"] == ["与上一轮完全一致"]
+    assert res["reasons"][0].startswith("与上一轮完全一致")
 
 
 # --------------------------------------------------------------- 换了实例的判定
@@ -441,3 +453,101 @@ def test_first_seen_carries_no_fabricated_facts(tmp_path, monkeypatch):
     assert res["verdict"] == "first-seen"
     assert res["changed_items"] == []
     assert res["review_required"] is False
+
+
+# ------------------------------- 三态：取不到值 ≠ 变了（2026-10-03 真实环境实测）
+# 真实现场：实例**活着**（守护进程 10308 存活、`chrome.exe` 14 个进程、端口 61777 可连、
+# profile 摘要与 target 主机全同），判定却是 `suspect-change` —— 唯一差异是
+# `launch_hash: 14778159747551229877 → None`。而 `None` 的成因是**本进程没有 launch 过**
+# （`launch_hash` 来自 batch 结果），与浏览器本身毫无关系。
+
+
+def test_read_only_audit_does_not_treat_missing_launch_hash_as_change(tmp_path, monkeypatch):
+    """⚠️ 只读审计形态：本轮 ``launch_hash`` 取不到 ⇒ **不得**折算成"变了"。
+
+    这是"恒真信号"的负对照：若把 ``None`` 当变化，**每一次只读审计都会报变化**
+    ⇒ ``suspect-change`` 变成恒真，而恒真的判据只会训练人忽略红色。
+    同时证明事实**不许被吞掉**：它必须出现在 ``uncomparable_items`` 里。
+    """
+    b = _bridge(tmp_path, monkeypatch, _runtime(), cdp_alive=True)
+    # 上一轮：有 launch_hash（那一轮真的 launch 过）
+    _pin_previous(b, tmp_path, _runtime(launch_hash=_HASH_1003_FROM))
+    # 本轮：**没有 launch**（只读审计）⇒ launch_hash 取不到
+    b._session_runtime = lambda: dict(_runtime(launch_hash=None))
+
+    res = b.check_instance_continuity()
+
+    # 前提：确实只有 launch_hash 取不到，别的都一致
+    assert res["current"]["launch_hash"] is None
+    assert res["current"]["daemon_pid"] == res["previous"]["daemon_pid"]
+    assert res["current"]["profile_digest"] == res["previous"]["profile_digest"]
+    assert res["current"]["profile_cdp_alive"] is True
+
+    assert res["verdict"] == "same", res["reasons"]
+    assert res["changed_items"] == []
+    assert [it["key"] for it in res["uncomparable_items"]] == ["launch_hash"]
+    assert res["review_required"] is False
+
+
+def test_same_requires_every_hard_criterion_to_be_compared(tmp_path, monkeypatch):
+    """``same`` 要求**所有** hard 判据都真比过 —— 少一条 ⇒ ``unknown``。
+
+    为什么不能"比过一条就算一致"：单条硬判据**单独成立也不够**。2026-10-02 20:29
+    实测过 `daemon_pid` **没变**而进程树被换 ⇒ "`daemon_pid` 相同"代表不了"还是同一个"。
+
+    ⚠️ 本条是被**注入对照 D** 逼出来的：原先写成"≥1 条硬判据可比"，于是
+    "只有 `daemon_pid` 可比、另两条取不到"的输入给出了 ``same`` —— 门槛是我拍的、太松。
+    """
+    # ① 三条 hard 全取不到 ⇒ unknown
+    b = _bridge(tmp_path, monkeypatch, _runtime(), cdp_alive=True)
+    # 唯一能比的是 launch_hash，且**与当前一致**（否则它自己就构成一个 soft 变化）
+    _seed_state(tmp_path, {"daemon_pid": None, "launch_hash": _HASH_BEFORE,
+                           "profile_digest": None, "profile_cdp_alive": None})
+    r1 = b.check_instance_continuity()
+    assert r1["verdict"] == "unknown", r1["reasons"]
+    assert r1["changed_items"] == []          # 不许把"没法比"折算成变化
+    assert {it["key"] for it in r1["uncomparable_items"]} == {
+        "daemon_pid", "profile_digest", "profile_cdp_alive"}
+
+    # ② **只有** daemon_pid 可比且相同（另两条 hard 取不到）⇒ 仍然是 unknown
+    b2 = _bridge(tmp_path, monkeypatch, _runtime(), cdp_alive=True)
+    _seed_state(tmp_path, {"daemon_pid": 8436, "launch_hash": _HASH_BEFORE,
+                           "profile_digest": None, "profile_cdp_alive": None})
+    r2 = b2.check_instance_continuity()
+    assert r2["verdict"] == "unknown", r2["reasons"]
+    assert [it["key"] for it in r2["uncomparable_items"]] == [
+        "profile_digest", "profile_cdp_alive"]
+    assert any("没能比过" in r for r in r2["reasons"]), r2["reasons"]
+
+
+def test_needs_relogin_is_three_state(tmp_path, monkeypatch):
+    """``needs_relogin`` 三态：**登录态读不出来**时是 ``None``，不折算成 ``True``。
+
+    原来写的是 ``is not True`` ⇒ 把"读不出来"（``None``）当成了"没有登录态"：
+    既从**未知**里挑了一种，又与 ``profile_has_douyin_session()`` 自己的文档
+    （"``None`` 一律按'有'处理"）**正好相反** —— 同一字段两处相反的 ``None`` 约定。
+    """
+    def _case(session_present):
+        br = _bridge(tmp_path, monkeypatch, _runtime(),
+                     session_present=session_present, cdp_alive=True)
+        _pin_previous(br, tmp_path, _runtime())
+        br._session_runtime = lambda: dict(_runtime(daemon_pid=9999))
+        return br.check_instance_continuity()
+
+    # ① 实例已换 + 登录态**确认为无** ⇒ True
+    r1 = _case(False)
+    assert r1["verdict"] == "new-instance"
+    assert r1["needs_relogin"] is True
+    assert "确认为无" in r1["needs_relogin_why"]
+
+    # ② 实例已换 + 登录态**确认存在** ⇒ False（换树与"要重扫"是两件事）
+    r2 = _case(True)
+    assert r2["verdict"] == "new-instance"
+    assert r2["needs_relogin"] is False
+    assert "不必重扫" in r2["needs_relogin_why"]
+
+    # ③ 实例已换 + 登录态**读不出来** ⇒ None（无法判定），理由必须写出来
+    r3 = _case(None)
+    assert r3["verdict"] == "new-instance"
+    assert r3["needs_relogin"] is None, "读不出来不许折算成 True/False"
+    assert "无法判定" in r3["needs_relogin_why"]
