@@ -172,6 +172,16 @@ class VideoOut(Base):
     segments: Mapped[list | None] = mapped_column(JSON, nullable=True)  # 成片段落 [{segment,asset_id,file,duration}]
     subtitles: Mapped[list | None] = mapped_column(JSON, nullable=True)  # 转写字幕 [{start,end,text}]（全局时间轴）
     copywriting: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # 发布文案 {title,topics,first_comment}
+    # P6 质量门控（主 PRD §10 C-03）。机械必检与人工复核**分两列存** ——
+    # 原文「机械通过独立于人工内容审核」，合成一列就没法在事后证明"人工那层做过没"。
+    # ⚠️ 契约 §3 的目标落点是 ``render_versions.technical_report`` / ``review_report``；
+    # 本列是**该概念的扩展列映射**（契约 §3 明写「新增表或扩展列映射上述概念，
+    # 实施者需在迁移报告中逐项说明映射」），等成片中心改走 ``render_versions``
+    # 时再把这两份报告迁过去。
+    #   quality_report ← render_versions.technical_report（机械必检）
+    #   review_report  ← render_versions.review_report（人工复核签署）
+    quality_report: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    review_report: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now())
 
 

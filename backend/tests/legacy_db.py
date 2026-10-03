@@ -6,8 +6,10 @@
   tags / templates / video_outs / viral_videos
 - **缺** tasks、folders（以及 P1 新增的作业表）
 - **无** ``alembic_version``（从未被 Alembic 管辖）
-- ``video_outs`` 缺 6 列：publish_platform / publish_link / publish_title /
-  segments / subtitles / copywriting
+- ``video_outs`` 缺若干后加列（P1 的发布字段/segments/subtitles/copywriting/
+  binding_state，P6 的 quality_report/review_report）——
+  逐列清单以 ``LEGACY_MISSING_COLUMNS`` 为准，此处**不写死条数**
+  （写死的数字迟早与夹具漂移，且漂移了没有信号）
 - ``viral_videos`` 缺 local_path
 
 为避免夹具与模型定义漂移，这里不手写 DDL，而是"先按当前模型建全量，
@@ -91,6 +93,10 @@ LEGACY_MISSING_COLUMNS = {
         "subtitles",
         "copywriting",
         "binding_state",
+        # ⚠️ P6：与 assets 上那四列同理 —— 必须真的从遗留库删掉，
+        #    否则迁移里 add_column 的那条分支永远跑不到而用例照样全绿。
+        "quality_report",
+        "review_report",
     ),
     "viral_videos": ("local_path",),
 }

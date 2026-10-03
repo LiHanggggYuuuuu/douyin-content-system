@@ -18,7 +18,8 @@ from .api import (asset_identity as asset_identity_api,
                   jobs as jobs_api, maintenance as maintenance_api,
                   multimodal as multimodal_api,
                   products as products_api,
-                  publish as publish_api, selection as selection_api,
+                  publish as publish_api, renders as renders_api,
+                  selection as selection_api,
                   tags as tags_api, tasks as tasks_api, viral as viral_api)
 from .database import SessionLocal, engine
 
@@ -115,6 +116,10 @@ app.include_router(asset_shots_api.router)
 # 生成是**确定性**的（同输入同产物、可复算），口播句只能由已确认事实拼出；
 # 缺证据只要求补录、不生成断言；批准走 §11 的"未确认事实拒绝"。
 app.include_router(content_briefs_api.router)
+# P6 新增：成片质量门控（主 PRD §10 C-03 / 契约 §3 ``render_versions``、§11）。
+# 机械必检与人工复核**分字段存**；``publishable`` 只是算出来的结论，
+# **不改** ``video_outs.status``（原文：异常导致 QUALITY_FAILED，不自动标记可发布）。
+app.include_router(renders_api.router)
 
 # 媒体文件静态访问（仅本机）
 config.MEDIA_DIR.mkdir(parents=True, exist_ok=True)

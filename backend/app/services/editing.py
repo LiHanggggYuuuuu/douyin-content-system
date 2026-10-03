@@ -176,6 +176,62 @@ def _detect_lead_start(file_path: str, has_audio: bool, duration: float) -> floa
     return round(min(lead, cap), 2)
 
 
+def _ensure_faststart(path: Path) -> Path:
+    """确保最终产物是 faststart（契约 §10 C-02：``moov`` 在 ``mdat`` 之前）。
+
+    实现方式是**重封装**（``-c copy``），不重编码：只挪原子顺序。
+    已经是 faststart 就原样返回，不做无谓的一遍全文件读写。
+
+    ⚠️ 这是门控上线后立刻抓到的第一处不符：此前转码/烧字幕/混 BGM 三路
+    写出都没带 ``-movflags +faststart``，按 T24 的"正常文件"标准全部不合规。
+    """
+    from . import quality_gate as _qg
+
+    if _qg.faststart_ready(str(path)) is True:
+        return path
+    out = path.with_name(f"{path.stem}_fs{path.suffix}")
+    cmd = [config.FFMPEG_BIN, "-y", "-i", str(path), "-c", "copy",
+           "-movflags", "+faststart", str(out)]
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=600,
+                           encoding="utf-8", errors="ignore")
+    except Exception as exc:  # noqa: BLE001 - 重封装失败不该把成片搞挂
+        logger.warning("faststart 重封装异常 | %s", exc)
+        return path
+    if r.returncode != 0 or not out.exists():
+        logger.warning("faststart 重封装失败，保留原产物 | %s",
+                       (r.stderr or "")[-200:])
+        return path
+    # 只在重封装**成功**时替换；旧文件保留同名不同名，便于排查
+    return out
+
+
+def _run_quality_gate(path: Path) -> dict | None:
+    """渲染后自检（主 PRD §10 C-03 自动必检）。
+
+    ⚠️ **质检本身失败不许把 compose 搞挂**（成片已经产出了，扔掉它更糟）；
+    但也不许**静默**：质检没跑成时返回一份 ``status=NOT_EVALUATED`` 的报告，
+    把"没判过"写进证据 —— 否则会变成"没跑质检"看起来像"质检通过".
+    """
+    from . import quality_gate as _qg
+
+    try:
+        verdict = _qg.gate_file(path, _qg.RenderSpec())
+        return verdict.as_dict()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("成片自检未完成 | %s", exc)
+        return {
+            "status": _qg.NOT_EVALUATED,
+            "code": None,
+            "ok": False,
+            "publishable": False,
+            "blocking_reasons": [f"质检未完成：{type(exc).__name__}: {exc}"],
+            "technical": None,
+            "business": None,
+            "review": None,
+        }
+
+
 def compose(template: Template, ready_assets: list[Asset], db=None,
             add_subtitle: bool = True, beat_sync: bool = True) -> dict:
     """执行成片。返回 {ok, video_out_id?, path?, segments:[...], error?}"""
@@ -316,6 +372,16 @@ def compose(template: Template, ready_assets: list[Asset], db=None,
                 if bgm.mix_bgm(str(final_path), bgm_file, str(bgm_out)):
                     final_path = bgm_out
 
+        # ---- 契约 §10 C-02：最终导出的默认参数含 **faststart**。
+        #      下面每一路写出（转码 / 字幕烧录 / BGM 混音）都没带 +faststart，
+        #      所以在这里**统一收口一次**；已经是 faststart 就跳过，不做无谓重封装。
+        final_path = _ensure_faststart(final_path)
+
+        # ---- P6 质量门控（主 PRD §10 C-03 自动必检）：渲染完立刻自检并落盘。
+        #      ⚠️ 自检**不改 status** —— 原文「异常导致 QUALITY_FAILED，
+        #      **不自动标记可发布**」。这份报告是给人工复核与发布门控看的证据。
+        quality_report = _run_quality_gate(final_path)
+
         vo = VideoOut(
             template_id=template.id,
             asset_ids=[s["asset_id"] for s in segments],
@@ -324,6 +390,7 @@ def compose(template: Template, ready_assets: list[Asset], db=None,
                       for s in segments],
             subtitles=all_subs,  # 转写字幕（全局时间轴），供剪映草稿生成字幕轨
             degrade_report=degrade_report,  # PRD C3 成片报告：缺段/降级/补拍建议
+            quality_report=quality_report,  # P6：机械必检报告（不自动改 status）
         )
         if db is not None:
             db.add(vo)
@@ -350,5 +417,9 @@ def list_outs(db) -> list[dict]:
         "file_path": v.file_path, "status": v.status, "metrics": v.metrics,
         "degrade_report": v.degrade_report,
         "segments": v.segments,  # nit4：返回段落供前端展示真实段名
+        # P6：两份质量报告**分开返回**（机械必检 / 人工复核），
+        # 因为它们说的不是一件事（原文：机械通过独立于人工内容审核）
+        "quality_report": v.quality_report,
+        "review_report": v.review_report,
         "created_at": str(v.created_at)[:19] if v.created_at else None,
     } for v in db.query(VideoOut).order_by(VideoOut.created_at.desc()).all()]
