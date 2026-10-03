@@ -191,8 +191,14 @@ def evaluate(
     required_fact_fields: Sequence[str] = (),
     fact_version: ProductFactVersion | None = None,
     snapshot_id: str | None = None,
+    used_variant_ids: Sequence[str] = (),
 ) -> EligibilityResult:
-    """在一个检查点上核验源资格与商品事实。**每次调用都实时读源。**"""
+    """在一个检查点上核验源资格与商品事实。**每次调用都实时读源。**
+
+    ``used_variant_ids``：本次任务**实际用到的素材**各自归属的规格 id。
+    非空时会在四个检查点上强制执行 T08 的"不得使用同商品其它规格素材"。
+    默认空 ⇒ 行为与接线前完全一致（向后兼容）。
+    """
     if checkpoint not in CHECKPOINTS:
         raise ValueError(f"未知检查点：{checkpoint!r}，应为 {CHECKPOINTS} 之一")
 
@@ -329,6 +335,41 @@ def evaluate(
                 ui_action="请先录入规格与 SKU",
                 live=live, detail=base_detail)
 
+    # ---- 步骤 8.5：素材归属规格（T08：不得静默使用同一商品**另一规格**的素材） ----
+    #
+    # `product_catalog.check_variant_scope()` 早已实现，但此前**全库零调用点** ——
+    # 一条"已实现却不生效"的约束，比没有更危险（看起来有门，实际门是画上去的）。
+    # 这里把它接进生产门控：四个检查点**都**会判定，且判定结果落进
+    # `production_gate_checks` 留痕（放行也留痕，否则"查过没有"无法审计）。
+    #
+    # ⚠️ **函数内导入**：`product_catalog` 在模块顶层反向导入了本模块（其 line 29），
+    #    在这里写顶层 import 会构成循环导入。
+    scope_detail: dict[str, Any] = {}
+    if variant is not None and used_variant_ids:
+        from .product_catalog import check_variant_scope
+
+        siblings = [row[0] for row in db.query(ProductVariant.id)
+                    .filter(ProductVariant.product_id == product.id).all()]
+        scope = check_variant_scope(
+            target_variant_id=variant.id,
+            provided_variant_ids=used_variant_ids,
+            sibling_variant_ids=siblings)
+        if not scope.ok:
+            return _blocked(
+                db, checkpoint=checkpoint, target_kind=target_kind, target_id=target_id,
+                code="VARIANT_SCOPE_VIOLATION",
+                message=("本次使用的素材属于同一商品的其它规格："
+                         + "、".join(scope.offending)),
+                ui_action="改用目标规格自己的素材；同一商品不同规格的素材不可混用",
+                live=live,
+                detail={**base_detail, "target_variant_id": variant.id,
+                        "offending_variant_ids": list(scope.offending),
+                        "used_variant_ids": sorted({v for v in used_variant_ids if v})})
+        scope_detail = {
+            "used_variant_ids": sorted({v for v in used_variant_ids if v}),
+            "sibling_variant_count": len(siblings),
+        }
+
     # ---- 步骤 9：到货状态（只在"正式成片就绪/发布"才成为硬条件） ----
     arrival = variant.arrival_state if variant is not None else None
     if variant is not None:
@@ -387,7 +428,7 @@ def evaluate(
                         "unconfirmed_fields": unconfirmed})
 
     # ---- 全部通过 ----
-    detail = {**base_detail, "checkpoint": checkpoint}
+    detail = {**base_detail, "checkpoint": checkpoint, **scope_detail}
     if variant is not None:
         detail["variant_key"] = variant.variant_key
         detail["arrival_state"] = variant.arrival_state

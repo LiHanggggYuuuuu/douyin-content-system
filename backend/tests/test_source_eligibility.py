@@ -658,3 +658,95 @@ def test_content_side_never_writes_back_to_source_config(db_session, source):
     assert _sha256(src.config_path) == before_config, "内容侧改写了源 config.py"
     assert sorted(p.name for p in src.root.iterdir()) == before_files, (
         "内容侧在源目录里建了文件")
+
+
+# ============================================ T08 素材归属规格（接线后）
+
+def _ready_with_sibling(db, src):
+    """就绪商品 + **同商品**的兄弟规格。
+
+    兄弟规格不需要到货 —— 门控判的是**目标规格**的到货状态，不是兄弟的。
+    """
+    from app.services import product_catalog as catalog
+
+    product, variant, reader = make_ready_product(db, src)
+    sibling = make_variant(db, product, "链长=50cm",
+                           merchant_sku_id="008",
+                           attributes={"chain_length_cm": 50})
+    catalog.confirm_arrival(db, sibling, arrival_state="ARRIVED",
+                            confirmed_by="店主张三")
+    db.commit()
+    return product, variant, sibling, reader
+
+
+def test_material_from_sibling_variant_is_blocked(db_session, source):
+    """T08 接线：目标是 45cm，却带了 50cm（同商品兄弟规格）的素材 ⇒ 门控必须拒绝。
+
+    接线前 `check_variant_scope()` **全库零调用点**，这条约束是"画上去的门"。
+    """
+    from app.models import ProductionGateCheck
+
+    src = source(products=TWO_SAME_NAME_PRODUCTS)
+    product, variant, sibling, reader = _ready_with_sibling(db_session, src)
+
+    result = _check(db_session, reader, product, "START", variant,
+                    used_variant_ids=[sibling.id])
+    db_session.commit()
+
+    assert result.allowed is False
+    assert result.reason_code == "VARIANT_SCOPE_VIOLATION"
+    assert sibling.id in result.message, "必须点明是哪一条规格的素材被误用"
+    assert result.detail["offending_variant_ids"] == [sibling.id]
+
+    row = (db_session.query(ProductionGateCheck)
+           .filter(ProductionGateCheck.reason_code == "VARIANT_SCOPE_VIOLATION")
+           .one())
+    assert row.allowed is False and row.target_id == variant.id
+
+
+def test_material_from_target_variant_is_allowed_and_recorded(db_session, source):
+    """用自己的素材放行，**且放行也要留痕**（否则"查过没有"无法审计）。"""
+    src = source(products=TWO_SAME_NAME_PRODUCTS)
+    product, variant, sibling, reader = _ready_with_sibling(db_session, src)
+
+    result = _check(db_session, reader, product, "START", variant,
+                    used_variant_ids=[variant.id])
+    assert result.allowed is True, (result.reason_code, result.message)
+    assert result.detail["used_variant_ids"] == [variant.id]
+    assert result.detail["sibling_variant_count"] == 2
+
+
+def test_scope_violation_blocks_every_checkpoint(db_session, source):
+    """四个检查点都必须判定 —— 不允许"提交时通过就一直有效"。"""
+    src = source(products=TWO_SAME_NAME_PRODUCTS)
+    product, variant, sibling, reader = _ready_with_sibling(db_session, src)
+
+    for checkpoint in CHECKPOINTS:
+        result = _check(db_session, reader, product, checkpoint, variant,
+                        used_variant_ids=[sibling.id])
+        assert result.allowed is False, checkpoint
+        assert result.reason_code == "VARIANT_SCOPE_VIOLATION", checkpoint
+
+
+def test_omitting_used_variant_ids_keeps_previous_behaviour(db_session, source):
+    """不传 `used_variant_ids` ⇒ 与接线前完全一致（向后兼容，不是"默认拒绝"）。"""
+    src = source(products=TWO_SAME_NAME_PRODUCTS)
+    product, variant, sibling, reader = _ready_with_sibling(db_session, src)
+
+    result = _check(db_session, reader, product, "START", variant)
+    assert result.allowed is True, (result.reason_code, result.message)
+    assert "used_variant_ids" not in result.detail
+
+
+def test_variant_ids_from_other_products_are_not_siblings(db_session, source):
+    """别的商品的规格不算"兄弟规格"（跨商品由上游选择逻辑负责，不在这里一刀切）。"""
+    src = source(products=TWO_SAME_NAME_PRODUCTS)
+    product, variant, sibling, reader = _ready_with_sibling(db_session, src)
+
+    other, _ = make_product(db_session, "别家项链")
+    other_variant = make_variant(db_session, other, "链长=60cm")
+    db_session.commit()
+
+    result = _check(db_session, reader, product, "START", variant,
+                    used_variant_ids=[other_variant.id])
+    assert result.allowed is True, (result.reason_code, result.message)

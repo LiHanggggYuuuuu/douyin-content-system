@@ -208,6 +208,29 @@ def test_eligibility_blocks_all_four_after_source_retraction(client, wired):
         assert body["detail"]["retract_overrides_status"] is True
 
 
+def test_eligibility_endpoint_enforces_material_variant_scope(client, wired):
+    """T08 接线（HTTP 层）：带了**同商品兄弟规格**的素材 ⇒ 端点必须拒绝。"""
+    product_id, variant_id = _prepare(client, wired)
+
+    sibling_id = client.post(
+        f"/api/v1/products/{product_id}/variants",
+        json={"variant_key": "链长=50cm", "merchant_sku_id": "008"}).json()["variant"]["id"]
+    client.post(f"/api/v1/variants/{sibling_id}/arrival",
+                json={"arrival_state": "ARRIVED", "confirmed_by": "店主张三"})
+
+    bad = client.post("/api/v1/eligibility/check", json={
+        "product_id": product_id, "variant_id": variant_id,
+        "checkpoint": "START", "used_variant_ids": [sibling_id]}).json()
+    assert bad["allowed"] is False
+    assert bad["reason_code"] == "VARIANT_SCOPE_VIOLATION"
+    assert bad["detail"]["offending_variant_ids"] == [sibling_id]
+
+    good = client.post("/api/v1/eligibility/check", json={
+        "product_id": product_id, "variant_id": variant_id,
+        "checkpoint": "START", "used_variant_ids": [variant_id]}).json()
+    assert good["allowed"] is True, (good["reason_code"], good["message"])
+
+
 def test_gate_checks_endpoint_exposes_history(client, wired):
     product_id, variant_id = _prepare(client, wired)
     client.post("/api/v1/eligibility/check", json={
