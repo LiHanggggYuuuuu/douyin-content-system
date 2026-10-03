@@ -2,6 +2,7 @@
 
 合规：不自动爬取竞品；链接导入仅解析用户主动提供的视频，下载内容仅内部解析用。
 """
+import json
 import shutil
 import subprocess
 import uuid
@@ -87,6 +88,155 @@ def _browser_env() -> dict:
            if k.upper() not in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")}
     env["NO_PROXY"] = "*"
     return env
+
+
+#: curl 下载与页面取证统一的 UA（与 agent-browser 里的 Chromium 对齐）
+_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+       "(KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36")
+
+#: 只认"真视频"：ffprobe 必须给出 video 流且时长大于该值。
+#:
+#: ⚠️ 旧判据是"文件 > 10KB"，**没有区分力**：2026-10-03 实测它把一张 11KB 的
+#: JPEG 头像判成了"下载成功"（假 PASS，物证隔离在
+#: `p5/evidence/_poc_dl/dl_poc/NOT_A_VIDEO_L2pp_*.bin`）。
+#: 判据必须能区分"下到了视频"与"下到了东西"——"200 / 有文件 / 够大"都不算。
+MIN_VIDEO_SECONDS = 5.0
+
+
+# ------------------------------- agent-browser 页面取值（后备通道，2026-10-03 重写）
+#
+# 目的：在**页面上下文**里调 `/aweme/v1/web/aweme/detail/`，取 `video.play_addr`。
+#
+# 为什么必须这样（两条都已实测证伪/证实，证据在 p5/evidence/_poc_dl/）：
+#   ✗ 旧实现取 `document.querySelector('video').src` → 抖音网页播放器走 MSE，
+#     `src` 为空串、`currentSrc` 是 `blob:` ⇒ curl 无对象可取。
+#   ✗ Python 侧直连该接口 → HTTP 403（uifid 门禁；毫秒级被 WAF 拒，签名没问题）。
+#   ✓ 在页面里 fetch → 200（cookie 与 uifid 由页面会话自带）→ play_addr 可用。
+#
+# ⚠️ agent-browser 的 `eval` **不 await Promise**（async IIFE 会返回 `{}`，
+#    本机 0.38.1 实测），所以拆成"发出 → 等 → 读回"两段。
+_AB_EVAL_KICK = (
+    "(() => {"
+    " const m = location.href.match(/\\/video\\/(\\d+)/)"
+    "   || location.href.match(/[?&]modal_id=(\\d+)/);"
+    " if (!m) return JSON.stringify({stage: 'no_id', href: location.href.slice(0, 200)});"
+    " const qs = new URLSearchParams({aweme_id: m[1], aid: '6383',"
+    "   device_platform: 'webapp', channel: 'channel_pc_web'});"
+    " window.__dcc = null;"
+    " fetch('/aweme/v1/web/aweme/detail/?' + qs.toString(), {credentials: 'include'})"
+    "   .then(r => r.json()).then(j => { window.__dcc = j; })"
+    "   .catch(e => { window.__dcc = {error: String(e)}; });"
+    " return JSON.stringify({stage: 'kicked', id: m[1]}); })()"
+)
+
+_AB_EVAL_READ = (
+    "(() => { const j = window.__dcc;"
+    " if (!j) return JSON.stringify({ready: false});"
+    " if (j.error) return JSON.stringify({ready: true, error: String(j.error).slice(0, 120)});"
+    " const ad = j.aweme_detail || {}; const v = ad.video || {};"
+    " const pick = k => ((v[k] && v[k].url_list) || [])"
+    "   .filter(u => typeof u === 'string' && u.startsWith('http'));"
+    " return JSON.stringify({ready: true, desc: (ad.desc || '').slice(0, 60),"
+    "   urls: [...pick('play_addr'), ...pick('download_addr')]}); })()"
+)
+
+
+def _verify_video_file(path: Path) -> tuple[bool, str]:
+    """真视频判据：必须有 video 流**且**时长 > MIN_VIDEO_SECONDS。
+
+    ⚠️ 两个坑，都是实测踩出来的：
+      1. 只判"文件 > 10KB"没有区分力（旧判据把 11KB 的 JPEG 头像判成成功）；
+      2. 只判"有 video 流"也没有区分力 —— ffprobe 会把**单帧图片**（JPEG）
+         同样报成 ``codec_type=video``，只是 ``duration=0``。
+    ⇒ 必须"有 video 流" **且** "时长够"两条同时成立。
+    """
+    try:
+        out = subprocess.run(
+            [config.FFPROBE_BIN, "-v", "error", "-show_entries",
+             "format=duration:stream=codec_type", "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=60,
+        )
+        data = json.loads(out.stdout or "{}")
+    except Exception as e:
+        return False, f"ffprobe 失败: {str(e)[:80]}"
+    kinds = [s.get("codec_type") for s in (data.get("streams") or [])]
+    duration = float((data.get("format") or {}).get("duration") or 0)
+    if "video" not in kinds:
+        return False, f"不是视频（流={kinds or '无'}）"
+    if duration <= MIN_VIDEO_SECONDS:
+        return False, f"时长异常（{duration:.2f}s ≤ {MIN_VIDEO_SECONDS}s）"
+    return True, f"ok（video, {duration:.2f}s）"
+
+
+def _download_and_verify(src: str, dest: Path) -> tuple[bool, str]:
+    try:
+        r = subprocess.run(
+            ["curl", "-sS", "-L", "-o", str(dest), "--max-time", "180",
+             "-A", _UA, "-e", "https://www.douyin.com/",
+             "-H", "Accept: */*", src],
+            capture_output=True, text=True, timeout=240, env=_browser_env(),
+        )
+    except Exception as e:
+        return False, f"curl 异常: {str(e)[:80]}"
+    if r.returncode != 0 or not dest.exists():
+        return False, f"curl rc={r.returncode}: {(r.stderr or '').strip()[:80]}"
+    return _verify_video_file(dest)
+
+
+def _resolve_play_addr_via_page(url: str) -> tuple[list[str], str]:
+    """用 agent-browser 在页面上下文里取 play_addr。返回 (候选直链, 说明)。
+
+    ⚠️ 会话名固定为 ``_VIRAL_SESSION``，``close`` **必带** ``--session``，
+    绝不 ``close --all``（否则会关掉别人的窗口，见本文件顶部注释）。
+    """
+    node = config.NODE_BIN
+    abjs = config.AGENT_BROWSER_JS
+    if not node or not abjs:
+        return [], ("浏览器通道不可用：未找到 node 或 agent-browser 入口"
+                    f"（node={node or '未找到'}，agent_browser={abjs or '未找到'}）")
+    env = _browser_env()  # 剔除无效代理，避免 ERR_NO_SUPPORTED_PROXIES
+    session_args = ["--session", _VIRAL_SESSION]
+    payload: dict = {}
+    try:
+        cmds = [
+            [node, abjs, *session_args, "open", url],
+            [node, abjs, *session_args, "wait", "5000"],
+            [node, abjs, *session_args, "eval", _AB_EVAL_KICK],
+            [node, abjs, *session_args, "wait", "4000"],
+            [node, abjs, *session_args, "eval", _AB_EVAL_READ],
+        ]
+        for c in cmds:
+            r = subprocess.run(c, capture_output=True, text=True, timeout=120, env=env)
+            if c[4] == "eval" and c[5] == _AB_EVAL_READ:
+                # ⚠️ agent-browser 把 eval 的返回值再包一层 JSON 字符串输出，
+                #    即 stdout == json.dumps(json.dumps(payload))（**双层编码**）。
+                #    旧实现用 `.strip('"')` 去壳 —— 那只会剥掉最外层引号，
+                #    内层的 `\"` 转义仍在 ⇒ json.loads 必抛 ⇒ 静默走 except 分支。
+                #    （这也解释了为什么旧代码"取 video.src"看起来像实现过、实际从没成过。）
+                raw = (r.stdout or "").strip()
+                try:
+                    payload = json.loads(raw)
+                    if isinstance(payload, str):      # 解出内层字符串，再解一次
+                        payload = json.loads(payload)
+                except Exception:
+                    payload = {"parse_error": raw[:120]}
+    except Exception as e:
+        return [], f"浏览器解析失败: {str(e)[:120]}"
+    finally:
+        try:
+            subprocess.run([node, abjs, *session_args, "close"],
+                           capture_output=True, timeout=30, env=env)
+        except Exception:
+            pass
+
+    if payload.get("error"):
+        return [], f"页面内取数失败: {payload['error']}"
+    if payload.get("parse_error"):
+        return [], f"页面内返回不可解析: {payload['parse_error']}"
+    urls = [u for u in (payload.get("urls") or []) if isinstance(u, str)]
+    if not urls:
+        return [], f"页面内未取到 play_addr（keys={sorted(payload)[:6]}）"
+    return urls, f"ok（{len(urls)} 条候选／desc={payload.get('desc') or ''}）"
 
 
 def _download_via_tool(url: str, timeout_s: int = 180) -> tuple[str | None, str]:
@@ -189,85 +339,29 @@ def import_url(payload: UrlImport, db: Session = Depends(get_db)):
     if tool_path:
         return _register_viral(url, tool_path, db, title=None)
 
-    # ---------- 后备：agent-browser 解析直链（无 cookie 弱路径） ----------
-    node = config.NODE_BIN
-    abjs = config.AGENT_BROWSER_JS
-    env = _browser_env()  # 剔除无效代理，避免 ERR_NO_SUPPORTED_PROXIES
-    page_title = ""
-    if not node or not abjs:
-        # ENV-01：依赖缺失时必须给出可执行的修复路径，而不是让空路径去 spawn 出一个
-        # 看不懂的 502。实测本机 agent-browser 未安装（npm 全局目录中不存在）。
+    # ---------- 后备：agent-browser 在页面上下文里取 play_addr（2026-10-03 重写） ----------
+    # 旧实现取 `video.src` 再 curl —— 该前提已被实测证伪（MSE blob），
+    # 详见 `_resolve_play_addr_via_page()` 上方注释。
+    play_urls, page_note = _resolve_play_addr_via_page(url)
+    if not play_urls:
         raise HTTPException(
-            503,
-            "浏览器后备通道不可用：未找到 node 或 agent-browser 入口"
-            f"（node={node or '未找到'}，agent_browser={abjs or '未找到'}）。"
-            f"下载工具也未成功：{tool_note}。"
-            "修复方式：运行 `bash start.sh check` 查看缺失项并按其提示安装，"
-            "或设置环境变量 NODE_BIN / AGENT_BROWSER_JS 指向实际路径；"
-            "也可手动下载视频文件后用【本地导入】上传。",
+            422,
+            f"未解析到视频地址（{page_note}）；下载工具也未成功：{tool_note}。"
+            "请手动下载视频文件后用【本地导入】上传",
         )
-    try:
-        # ⚠️ 每条命令都带**本功能专属的会话名**（2026-10-01 修）。
-        #
-        # 原来这里所有命令都不带 `--session`，包括最后那句裸 `close` —— 那意味着
-        # 关的是 agent-browser 的**默认会话**：范围不由这段代码决定，而是由
-        # "环境里此刻还有谁在用默认会话"决定。业主实际踩到的后果是"我手动打开的
-        # 抖音窗口被脚本关掉了"（agent-browser 的守护进程拥有它启动的 Chrome
-        # 进程树，守护进程退出会连窗口一起终止：官方文档 core:428 / 1456）。
-        # 给本功能独立的会话名之后，这里的 open/close 只在**自己的**窗口上生效。
-        session_args = ["--session", _VIRAL_SESSION]
-        cmds = [
-            [node, abjs, *session_args, "open", url],
-            [node, abjs, *session_args, "wait", "3500"],
-            [node, abjs, *session_args, "eval",
-             "(() => { const v=document.querySelector('video'); "
-             "return JSON.stringify({src: (v && v.src && v.src.startsWith('http')) ? v.src : '', "
-             "title: document.title}); })()"],
-        ]
-        src = ""
-        for c in cmds:
-            r = subprocess.run(c, capture_output=True, text=True, timeout=120, env=env)
-            if c[2] == "eval":
-                # eval 输出为 JSON 字符串（外层引号剥掉后再解析）
-                import json as _json
-                try:
-                    raw = (r.stdout or "").strip().strip('"')
-                    d = _json.loads(raw)
-                    src = d.get("src") or ""
-                    page_title = d.get("title") or ""
-                except Exception:
-                    src = (r.stdout or "").strip().strip('"')
-        # 关闭浏览器：**只关自己这个会话**（原来是没有 `--session` 的裸 close）
-        subprocess.run([node, abjs, *session_args, "close"],
-                       capture_output=True, timeout=30, env=env)
-    except Exception as e:
-        raise HTTPException(502, f"浏览器解析失败: {str(e)[:150]}")
 
-    if not src:
-        hint = ""
-        if "验证码" in page_title or "验证" in page_title:
-            hint = "（抖音弹出验证码/风控页，自动化浏览器无法通过）"
-        raise HTTPException(422, f"未解析到视频地址{hint}；下载工具也未成功：{tool_note}。"
-                                  "请手动下载视频文件后用【本地导入】上传")
-
-    # 直链下载
-    uid = uuid.uuid4().hex[:10]
-    ext = Path(url).suffix or ".mp4"
-    dest = config.VIRAL_DIR / f"{uid}{ext}"
-    try:
-        r = subprocess.run(
-            ["curl", "-L", "-o", str(dest), "--max-time", "60", "-A",
-             "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", src],
-            capture_output=True, timeout=90, env=env,
-        )
-        if r.returncode != 0 or not dest.exists() or dest.stat().st_size < 10_000:
-            raise RuntimeError("下载失败或文件过小")
-    except Exception as e:
+    failures: list[str] = []
+    for src in play_urls[:3]:
+        uid = uuid.uuid4().hex[:10]
+        dest = config.VIRAL_DIR / f"{uid}.mp4"
+        ok, why = _download_and_verify(src, dest)
+        if ok:
+            return _register_viral(url, dest, db, title=None)
         dest.unlink(missing_ok=True)
-        raise HTTPException(502, f"视频下载失败（签名可能过期）: {str(e)[:120]}；"
-                                 f"下载工具也未成功：{tool_note}。请手动下载后用本地导入")
+        failures.append(why)
 
-    return _register_viral(url, dest, db, title=f"爆款{uid}")
+    raise HTTPException(502, f"视频下载失败：{failures[:3]}；"
+                             f"下载工具也未成功：{tool_note}。请手动下载后用本地导入")
 
 
 def _register_viral(source_url: str, file_path, db, title: str | None) -> dict:
