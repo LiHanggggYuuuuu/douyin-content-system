@@ -10,6 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from . import bootstrap, config
 from .logging_config import setup_logging
 from .api import (asset_identity as asset_identity_api,
+                  asset_shots as asset_shots_api,
                   assets as assets_api, attribution as attribution_api,
                   discovery as discovery_api, editing as editing_api,
                   health as health_api,
@@ -105,6 +106,10 @@ app.include_router(multimodal_api.router)
 # P5 新增：素材身份与来源（契约 §3 / 主 PRD §9）。**入库即记身份候选**，
 # 但确认是**单独的人工动作**（不靠上传动作、更不靠视觉相似度自动确认）。
 app.include_router(asset_identity_api.router)
+# P5 新增：镜头层（契约 §3 ``asset_shots`` / §11 ``PATCH /shots/{id}``）。
+# 入库时自动切镜头、探测质量信号、把口播句边界归到镜头；**边界不是真值**，
+# 人可以改（改完 version+1，重跑自动切分不会冲掉人工边界）。
+app.include_router(asset_shots_api.router)
 
 # 媒体文件静态访问（仅本机）
 config.MEDIA_DIR.mkdir(parents=True, exist_ok=True)

@@ -61,6 +61,8 @@ NON_LEGACY_TABLES = (
     # P5 素材身份（仅 asset_products 是新表；assets 上另有 4 个新列，
     # 见 LEGACY_MISSING_COLUMNS —— 那里才是"库里应该有、遗留库不该有"的落点）
     "asset_products",
+    # P5 镜头层（纯新增表，无新列落在既有表上）
+    "asset_shots",
 )
 
 # 兼容旧名（P1 时期的调用点）
@@ -117,7 +119,8 @@ def build_legacy_db(db_path: Path, *, with_rows: bool = True) -> None:
             conn.exec_driver_sql(f'DROP TABLE IF EXISTS "{t}"')
         # 索引必须先于列删除，否则 SQLite 拒绝 DROP COLUMN
         for idx in ("ix_video_outs_binding_state",
-                    "ix_assets_content_hash", "ix_assets_rights_scope"):
+                    "ix_assets_content_hash", "ix_assets_rights_scope",
+                    "ix_asset_shots_asset_id", "ix_asset_shots_status"):
             conn.exec_driver_sql(f'DROP INDEX IF EXISTS "{idx}"')
         for table, cols in LEGACY_MISSING_COLUMNS.items():
             for col in cols:

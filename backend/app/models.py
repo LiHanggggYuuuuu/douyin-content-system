@@ -3,8 +3,8 @@ import json
 from datetime import datetime, timezone
 
 from sqlalchemy import (
-    Boolean, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text,
-    UniqueConstraint, func,
+    Boolean, CheckConstraint, DateTime, Float, ForeignKey, Index, Integer, JSON,
+    String, Text, UniqueConstraint, func,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -602,6 +602,90 @@ class AssetProduct(Base):
             "id": self.id, "asset_id": self.asset_id, "variant_id": self.variant_id,
             "identity_status": self.identity_status, "evidence": self.evidence,
             "confirmed_by": self.confirmed_by,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class AssetShot(Base):
+    """镜头层（契约 §3 ``asset_shots``；主 PRD §9「素材分为文件、镜头、可用语句三个层次」）。
+
+    契约 §3 给的核心字段是
+    ``id,asset_id,start_ms,end_ms,variant_ids,tags,quality,transcript_refs,status``，
+    唯一性/关联约束是「**时间包含于原文件**」。逐项落法：
+
+    - ``start_ms`` / ``end_ms`` —— 镜头在原文件里的起止（毫秒，统一时间基）。
+    - ``variant_ids`` —— 该镜头里**出现**的规格集合。契约把这条写成"多商品有显式标签"
+      （T21）。⚠️ 它**不是**身份确认：身份确认在 ``asset_products``（素材级）；
+      这里只是"这个镜头的画面里有哪些商品"，与"这条素材属于谁"是两件事。
+    - ``tags`` —— 镜头标签（自动 + 人工）。``quality`` 之外的结构性标注放这里。
+    - ``quality`` —— **质量信号集合**，不是单一评分。主 PRD §9 原文：
+      「自动检测产生信号和证据，**不把单一阈值当最终观感评分**」⇒ 这里存
+      ``{"signals": [...], "summary": {...}}``，每个信号自带 ``kind/severity/
+      producer/detail``，界面照原样展示，由人确认可用区间或排除区间。
+    - ``transcript_refs`` —— 落在本镜头区间内的口播**句边界**
+      （``[{"start_ms","end_ms","text"}]``）。T21「片段时间合法且**口播边界可查看**」；
+      主 PRD §9「语句保存转写、词时间戳或句边界、人工修正」。
+    - ``status`` —— ``READY`` / ``NEEDS_REVIEW`` / ``EXCLUDED``（见 ``asset_index``）。
+
+    ---- 契约之外新增的三列（迁移报告里逐项说明理由）----
+    - ``source_duration_ms`` —— 切分时**据以校验**的原片时长。存在的唯一理由是
+      让「时间包含于原文件」成为**数据库级**约束而不是服务层的口头承诺：
+      没有它就没法写 ``CHECK(end_ms <= source_duration_ms)``。
+      它同时留证"这次校验用的是哪个时长"（ffprobe 与 ``assets.duration`` 是两个来源）。
+    - ``boundary_producer`` —— 边界是谁给的（``ffmpeg:scdet@10`` / ``human:<name>``）。
+      主 PRD §8 原文：「**分镜自动检测并非真值**，用户可调整边界」⇒ 必须能一眼看出
+      这条边界是机器切的还是人改的。改动边界即改写这一列。
+    - ``version`` —— 契约 §11 ``PATCH /shots/{id}`` 的入参含 ``expected_version``，
+      所以行本身必须有一个可"期待"的版本号。每次人工改动 +1（乐观并发控制）。
+
+    ⚠️ **不建**到 ``assets`` 之外的任何外键：``variant_ids`` 里的 id 与
+    ``asset_products`` 一样用字符串表达，避免删除商品时产生级联歧义。
+    """
+    __tablename__ = "asset_shots"
+    __table_args__ = (
+        # 「时间包含于原文件」的**结构化表达**：起止必须落在 [0, source_duration]
+        # 内且不倒置。上游若传来越界区间，DB 直接拒绝，而不是留一条"看起来合法"的行。
+        CheckConstraint("start_ms >= 0", name="ck_asset_shots_start_nonneg"),
+        CheckConstraint("end_ms > start_ms", name="ck_asset_shots_end_after_start"),
+        CheckConstraint("end_ms <= source_duration_ms",
+                        name="ck_asset_shots_within_source"),
+        CheckConstraint("source_duration_ms > 0", name="ck_asset_shots_source_positive"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    asset_id: Mapped[int] = mapped_column(
+        ForeignKey("assets.id", ondelete="CASCADE"), index=True)
+    start_ms: Mapped[int] = mapped_column(Integer)
+    end_ms: Mapped[int] = mapped_column(Integer)
+    #: 切分时校验所用的原片时长（毫秒）—— 见类 docstring
+    source_duration_ms: Mapped[int] = mapped_column(Integer)
+    variant_ids: Mapped[list] = mapped_column(JSON, default=list)
+    tags: Mapped[list] = mapped_column(JSON, default=list)
+    quality: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    transcript_refs: Mapped[list] = mapped_column(JSON, default=list)
+    status: Mapped[str] = mapped_column(String(24), default="NEEDS_REVIEW", index=True)
+    boundary_producer: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow,
+                                                 onupdate=_utcnow)
+
+    @property
+    def duration_ms(self) -> int:
+        return max(0, int(self.end_ms) - int(self.start_ms))
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "asset_id": self.asset_id,
+            "start_ms": self.start_ms, "end_ms": self.end_ms,
+            "duration_ms": self.duration_ms,
+            "source_duration_ms": self.source_duration_ms,
+            "variant_ids": list(self.variant_ids or []),
+            "tags": list(self.tags or []),
+            "quality": self.quality, "transcript_refs": list(self.transcript_refs or []),
+            "status": self.status, "boundary_producer": self.boundary_producer,
+            "version": self.version,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }

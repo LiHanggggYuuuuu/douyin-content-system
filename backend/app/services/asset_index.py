@@ -1,7 +1,7 @@
 """素材索引与身份约束（实施手册 §3：「新增 services/asset_index.py —— 商品事实、
 拍摄清单、**镜头索引与身份约束**」；契约 §3；主 PRD §9 A 模块）。
 
-这个模块回答四个问题，全部围绕「这条素材到底是谁的、能不能拿去生产」：
+这个模块回答五个问题，全部围绕「这条素材到底是谁的、能不能拿去生产」：
 
 1. **同一条片子重复导入怎么办** —— ``compute_content_hash`` / ``find_by_content_hash``
    （主 PRD §9「内容hash做精确去重」、T21「相同 hash 不重复占用」）。
@@ -12,13 +12,21 @@
 4. **它能不能进生产候选** —— ``check_assets_for_production``（主 PRD §9
    「reference绝不进入生产候选」「素材就绪门槛…允许用途确认」；T21
    「reference 永不作为生产素材」「未知商品需人工确认」）。
+5. **它能被拆成哪些可用镜头、每段质量如何、说到哪句话** —— ``plan_shots`` /
+   ``replace_shots_for_asset`` / ``update_shot``（契约 §3 ``asset_shots``；
+   主 PRD §9「素材分为文件、镜头、可用语句三个层次」；T21「片段时间合法且
+   口播边界可查看。低质片保留但不可静默当合格」）。
 
-⚠️ 本模块**只依赖** ``..models``
---------------------------------
+⚠️ 本模块**只依赖** ``..models``（外加 ``.multimodal`` 的只读能力）
+---------------------------------------------------------------
 ``source_eligibility`` 在**模块顶层**导入本模块，而 ``product_catalog`` 又在顶层
 反向导入 ``source_eligibility``。所以这里**绝不能**导入 ``product_catalog``，
 否则立刻成环。商品侧的东西（``ProductVariant``）直接从 ``..models`` 取，
 它不反向依赖任何 service。
+
+``.multimodal``（P4 的切分/转写层）**不反向导入**本模块，所以镜头层可以复用它的
+``media.detect_scenes`` / ``contracts.merge_boundaries`` / ``asr.transcribe`` ——
+**不重造**已有的切镜头与转写实现（这是本批次最容易犯的错：另写一套 scdet 解析）。
 """
 from __future__ import annotations
 
@@ -29,6 +37,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+from .. import config
 from ..models import Asset, AssetProduct, ProductVariant
 
 #: 主 PRD §9 原文给出的三类来源权利
@@ -364,24 +373,763 @@ def validate_rights_scope(value: str | None) -> str | None:
     return text
 
 
+# =================================================================== 镜头层
+# 契约 §3 ``asset_shots``；主 PRD §9 A 模块；实施手册 P5.2；验收 T21。
+#
+# 设计上刻意**只复用、不重造**：
+#   - 切镜头  → ``multimodal.media.detect_scenes``（已经过 P4 实测标定，且会如实上报
+#               "放宽了阈值"这件事）
+#   - 合边界  → ``multimodal.contracts.merge_boundaries``（切点为硬边界、语音为软边界）
+#   - 口播    → ``multimodal.asr.transcribe``（**把"无声成功"与"ASR 失败"分开**的那个转写器）
+# 本层新增的只有：**质量信号**、**句边界到镜头的归属**、**时间合法性**、
+# **可人工调整的版本化边界**。
+
+#: 镜头状态。``EXCLUDED`` 是**人的动作**（主 PRD §9「用户可确认可用区间或排除区间」），
+#: 自动流程**永远不会**自己产出它。
+SHOT_READY = "READY"
+SHOT_NEEDS_REVIEW = "NEEDS_REVIEW"
+SHOT_EXCLUDED = "EXCLUDED"
+SHOT_STATUSES = frozenset({SHOT_READY, SHOT_NEEDS_REVIEW, SHOT_EXCLUDED})
+
+#: 质量信号种类（主 PRD §9 原文逐项：「解码错误、黑帧、冻结、严重模糊、音频削波、
+#: 可懂度问题」，外加一条**取不到判据**时的 ``*_UNAVAILABLE``）。
+QUALITY_KINDS = frozenset({
+    "DECODE_ERROR",          # 解码错误
+    "BLACK_FRAME",           # 黑帧
+    "FREEZE",                # 冻结
+    "BLUR",                  # 严重模糊
+    "BLUR_UNAVAILABLE",      # 模糊判据取不到（**三态**，不当作"不模糊"）
+    "AUDIO_CLIPPING",        # 音频削波
+    "SPEECH_UNINTELLIGIBLE", # 可懂度问题
+})
+
+#: 严重度。只有 ``BLOCKING`` 表示"这段根本不能用"；``WARNING`` 一律交人确认。
+SEV_INFO = "INFO"
+SEV_WARNING = "WARNING"
+SEV_BLOCKING = "BLOCKING"
+
+#: 阈值（**都是信号阈值，不是观感评分** —— 主 PRD §9 原文如此要求）
+#: 模糊：Laplacian 方差，**在固定分析宽度下算**（分辨率不变时该指标才可比）。
+#: 标定（2026-10-03，分析宽度 360px，ffmpeg 9.0 + cv2 4.10）：
+#:   纯色 0.00 ／ testsrc2+gblur σ6 = 1.48 ／ 真实片 gblur σ16 = 2.15
+#:   ／ 真实片 gblur σ8 = 5.48 ／ 真实片 gblur σ4 = 22.77
+#:   ‖ 真实片清晰帧 = 254.35 ／ testsrc2 清晰帧 = 830.35
+#: 取 100：最"清晰"的模糊样本 22.77（低 4.4 倍）、最"模糊"的清晰样本 254.35（高 2.5 倍）。
+BLUR_ANALYSIS_WIDTH = 360
+BLUR_LAPLACIAN_VAR_WARN = 100.0
+#: 削波：volumedetect 的 max_volume 离 0 dB 多近算踩顶。
+AUDIO_CLIPPING_MAX_DB = -0.5
+#: 黑帧/冻结：低于这个时长的事件不报（避免把转场黑场当问题）。
+MIN_EVENT_MS = 100
+#: 冻结：freezedetect 的噪声门与最小时长（与 probe.freeze_signal 同口径）。
+FREEZE_NOISE = "-50dB"
+FREEZE_MIN_DURATION_S = 1.0
+
+#: ``boundary_producer`` 的前缀：人改过的边界重跑时**必须保留**（主 PRD §8
+#: 「分镜自动检测并非真值，用户可调整边界；调整产生新版本并使受影响分析失效」）。
+HUMAN_BOUNDARY_PREFIX = "human:"
+
+
+def _overlaps(a_start: int, a_end: int, b_start: int, b_end: int) -> bool:
+    return a_start < b_end and b_start < a_end
+
+
+@dataclass(frozen=True)
+class QualitySignal:
+    """一条质量信号。**不是评分** —— 自带 ``producer`` 与原始 ``detail``。
+
+    主 PRD §9：「自动检测产生信号和证据，不把单一阈值当最终观感评分」。
+    所以这里同时给出"是什么"与"凭什么"：``kind`` + ``detail`` 里的原始度量 +
+    ``producer``（哪个滤镜/哪个模型算的）。界面照原样展示，由人判断。
+    """
+
+    kind: str
+    severity: str
+    start_ms: int
+    end_ms: int
+    detail: dict
+    producer: str
+
+    def to_dict(self) -> dict:
+        return {
+            "kind": self.kind, "severity": self.severity,
+            "start_ms": self.start_ms, "end_ms": self.end_ms,
+            "detail": dict(self.detail), "producer": self.producer,
+        }
+
+
+@dataclass(frozen=True)
+class ShotDraft:
+    """一个待落库的镜头（``plan_shots`` 的产物，尚未写库）。"""
+
+    start_ms: int
+    end_ms: int
+    variant_ids: tuple[str, ...]
+    tags: tuple[str, ...]
+    quality: dict | None
+    transcript_refs: tuple[dict, ...]
+    status: str
+    boundary_producer: str
+
+    @property
+    def duration_ms(self) -> int:
+        return int(self.end_ms) - int(self.start_ms)
+
+    def to_dict(self) -> dict:
+        return {
+            "start_ms": self.start_ms, "end_ms": self.end_ms,
+            "duration_ms": self.duration_ms, "variant_ids": list(self.variant_ids),
+            "tags": list(self.tags), "quality": self.quality,
+            "transcript_refs": [dict(t) for t in self.transcript_refs],
+            "status": self.status, "boundary_producer": self.boundary_producer,
+        }
+
+
+@dataclass(frozen=True)
+class ShotPlan:
+    """一次镜头规划的完整结果（含**探测过程的如实记录**）。
+
+    ``probe_status`` 三态（**不把"没取到"压成"没问题"**）：
+
+    - ``OK``      —— 切分与全部质量探测都拿到了结果
+    - ``PARTIAL`` —— 切分成功，但有质量探测失败（``notes`` 里逐条说明失败项）
+    - ``FAILED``  —— 切分本身失败 ⇒ 退回"整片一段"，并在 ``notes`` 里说明
+    """
+
+    duration_ms: int
+    spans: tuple[tuple[int, int], ...]
+    drafts: tuple[ShotDraft, ...]
+    signals: tuple[QualitySignal, ...]
+    transcript_status: str | None
+    probe_status: str
+    scene_meta: dict
+    notes: tuple[str, ...]
+
+    def to_dict(self) -> dict:
+        return {
+            "duration_ms": self.duration_ms,
+            "spans": [list(s) for s in self.spans],
+            "drafts": [d.to_dict() for d in self.drafts],
+            "signals": [s.to_dict() for s in self.signals],
+            "transcript_status": self.transcript_status,
+            "probe_status": self.probe_status,
+            "scene_meta": self.scene_meta,
+            "notes": list(self.notes),
+        }
+
+
+# ------------------------------------------------------------------ 媒体探测
+def _ffmpeg_blob(args: list[str], timeout: int = 300) -> tuple[str, int]:
+    """跑一次 ffmpeg，把 stderr+stdout 合起来返回（事件都打在 stderr）。"""
+    import subprocess
+
+    try:
+        out = subprocess.run([config.FFMPEG_BIN, "-hide_banner", *args],
+                             capture_output=True, text=True, timeout=timeout,
+                             encoding="utf-8", errors="ignore")
+    except subprocess.TimeoutExpired as exc:
+        return f"TIMEOUT: {exc}", -1
+    return (out.stderr or "") + "\n" + (out.stdout or ""), out.returncode
+
+
+def _decode_errors(path: str | Path, timeout: int = 300) -> tuple[int, str]:
+    """整片解码一遍，统计错误行。返回 ``(错误行数, 样例)``。
+
+    ⚠️ "能 ffprobe 出元数据"**不等于**"能解码到底" —— 容器头部完好、中段损坏的
+    文件探测得过、播不出来。所以这里真的解一遍。
+    """
+    blob, rc = _ffmpeg_blob(["-v", "error", "-i", str(path), "-f", "null", "-"], timeout)
+    if rc == -1:
+        return -1, blob[:300]
+    lines = [ln.strip() for ln in blob.splitlines()
+             if ln.strip() and not ln.startswith("TIMEOUT")]
+    return len(lines), " | ".join(lines[:3])[:300]
+
+
+def _interval_events(path: str | Path, vf: str, pattern: str,
+                     timeout: int = 300) -> list[tuple[int, int]]:
+    """用某个滤镜扫整片，抽出 ``(start_ms, end_ms)`` 区间。
+
+    ``pattern`` 里两个捕获组分别是起点秒与终点秒。抽不到起点的事件（如一直冻到
+    文件结束、没有 ``freeze_end``）用 ``-1`` 表示终点，由调用方补成片尾。
+    """
+    blob, _rc = _ffmpeg_blob(["-i", str(path), "-vf", vf, "-an", "-f", "null", "-"],
+                             timeout)
+    return _parse_intervals(blob, pattern)
+
+
+def _parse_intervals(blob: str, pattern: str) -> list[tuple[int, int]]:
+    """从 ffmpeg 日志里抽 ``(start_ms, end_ms)``；终点缺失记 ``-1``。"""
+    import re
+
+    out: list[tuple[int, int]] = []
+    for m in re.finditer(pattern, blob):
+        try:
+            s = float(m.group(1))
+        except (TypeError, ValueError):
+            continue
+        e: float | None = None
+        if m.lastindex and m.lastindex >= 2:
+            try:
+                e = float(m.group(2))
+            except (TypeError, ValueError):
+                e = None
+        out.append((int(round(s * 1000)), -1 if e is None else int(round(e * 1000))))
+    out.sort()
+    return out
+
+
+#: 黑帧与冻结**共用一次解码**（两个都是直通式视频滤镜）。原先各扫一遍整片，
+#: 一条 64 秒 1080p 素材要多解一遍码 —— 这两条信号没有任何理由各占一次全片解码。
+QUALITY_VF = ("blackdetect=d=0.1:pic_th=0.98,"
+              f"freezedetect=n={FREEZE_NOISE}:d={FREEZE_MIN_DURATION_S}")
+_BLACK_RE = r"black_start:\s*([\d.]+)\s+black_end:\s*([\d.]+)"
+
+
+def _quality_pass(path: str | Path, timeout: int = 300) -> tuple[list[tuple[int, int]],
+                                                                list[tuple[int, int]],
+                                                                int]:
+    """一次解码同时取黑帧与冻结区间。返回 ``(黑帧, 冻结, ffmpeg 退出码)``。
+
+    ⚠️ 返回值里带 **退出码** 是刻意的：如果这一趟本身没跑成（超时/解码错），
+    两个列表都会是空的 —— 而"空"会被读成"**没有**黑帧、**没有**冻结"。
+    调用方必须凭退出码把这种情况判为"探测失败"，不能让"没取到"伪装成"干净"。
+    """
+    blob, rc = _ffmpeg_blob(["-i", str(path), "-vf", QUALITY_VF, "-an",
+                             "-f", "null", "-"], timeout)
+    return _parse_intervals(blob, _BLACK_RE), _parse_freeze(blob), rc
+
+
+def _parse_freeze(blob: str) -> list[tuple[int, int]]:
+    """冻结区间。输出是**两条**独立日志行（``freeze_start`` / ``freeze_end``），
+    不是同一行里的一对 —— 所以按出现顺序配对，不能用一个正则吃两列。
+    """
+    import re
+
+    starts = sorted(int(round(float(m.group(1)) * 1000)) for m in
+                    re.finditer(r"freezedetect\.freeze_start:\s*([\d.]+)", blob))
+    ends = sorted(int(round(float(m.group(1)) * 1000)) for m in
+                  re.finditer(r"freezedetect\.freeze_end:\s*([\d.]+)", blob))
+    out: list[tuple[int, int]] = []
+    for idx, s in enumerate(starts):
+        # 没有配对的 freeze_end ⇒ 冻结一直持续到文件结束
+        out.append((s, ends[idx] if idx < len(ends) else -1))
+    out.sort()
+    return out
+
+
+def _blur_variance(frame_path: str | Path) -> float | None:
+    """单帧的 Laplacian 方差。cv2 不可用时返回 ``None``（**不返回 0**）。"""
+    try:
+        import cv2
+    except ImportError:
+        return None
+    img = cv2.imread(str(frame_path), cv2.IMREAD_GRAYSCALE)
+    if img is None or img.size == 0:
+        return None
+    try:
+        h = int(round(img.shape[0] * BLUR_ANALYSIS_WIDTH / img.shape[1]))
+        img = cv2.resize(img, (BLUR_ANALYSIS_WIDTH, h), interpolation=cv2.INTER_AREA)
+        return float(cv2.Laplacian(img, cv2.CV_64F).var())
+    except Exception:                      # noqa: BLE001 — 取不到就是取不到
+        return None
+
+
+# ------------------------------------------------------------------ 口播归属
+def map_transcripts_to_shots(
+    spans: Iterable[tuple[int, int]],
+    transcript_segments: Iterable[Any],
+) -> list[tuple[dict, ...]]:
+    """把口播**句边界**归属到镜头（T21「口播边界可查看」）。
+
+    归属规则：**按句子中点落在哪个镜头**。刻意不用"有交集就算"——
+    那句话会让一个横跨两次转场的句子同时出现在两个镜头里，
+    于是"这一段说了什么"变成两处都能答、且答案不同。
+    中点归属保证：每一句**恰好**属于一段。
+
+    ``clipped=True`` 表示这句话在本镜头里**没说完**（句子起止超出了镜头区间）——
+    它是给下游编辑链的显式警告：直接按镜头裁切会**切断句子**
+    （主 PRD §10 C-01「没有排除区间」、T23「不为卡点切断口播句子」）。
+    """
+    segs: list[dict] = []
+    for raw in transcript_segments:
+        if isinstance(raw, dict):
+            s, e, text = raw.get("start_ms"), raw.get("end_ms"), raw.get("text", "")
+        else:
+            s, e, text = getattr(raw, "start_ms", None), getattr(raw, "end_ms", None), \
+                getattr(raw, "text", "")
+        if s is None or e is None:
+            continue
+        s, e = int(s), int(e)
+        if e <= s:
+            continue
+        segs.append({"start_ms": s, "end_ms": e, "text": str(text)})
+    segs.sort(key=lambda x: (x["start_ms"], x["end_ms"]))
+
+    out: list[list[dict]] = [[] for _ in spans]
+    for seg in segs:
+        mid = (seg["start_ms"] + seg["end_ms"]) // 2
+        for idx, (a, b) in enumerate(spans):
+            if a <= mid < b:
+                ref = dict(seg)
+                ref["clipped"] = bool(seg["start_ms"] < a or seg["end_ms"] > b)
+                out[idx].append(ref)
+                break
+    return [tuple(items) for items in out]
+
+
+# ------------------------------------------------------------------ 规划
+def plan_shots(
+    path: str | Path,
+    *,
+    duration_ms: int | None = None,
+    variant_ids: Iterable[str] = (),
+    scene_threshold: float | None = None,
+    min_segment_ms: int | None = None,
+    frames_dir: str | Path | None = None,
+    transcript: Any = None,
+    probe_audio: bool = True,
+) -> ShotPlan:
+    """把一条素材规划成镜头（**只读，不写库**）。
+
+    ``transcript`` 可注入（测试用）；为 ``None`` 时自己跑 ``asr.transcribe``。
+    传入 ``TranscriptResult`` 时，``status`` 会被如实记进 ``transcript_status`` ——
+    **"转写器炸了"与"这条片子没人说话"必须在结果里长得不一样**（P4/T16 的口径）。
+
+    ``probe_audio=False`` 供调用方在已知无音轨时跳过电平与转写（省两次 ffmpeg）。
+    """
+    from .multimodal import asr, contracts, media
+
+    src = Path(path)
+    notes: list[str] = []
+    signals: list[QualitySignal] = []
+    failed_probes: list[str] = []
+
+    # ---- 1) 时长：以**本次探测**为准（并作为落库的 source_duration_ms）
+    try:
+        info = media.probe_streams(src)
+        dur = int(info["duration_ms"])
+        has_audio = bool(info.get("has_audio"))
+    except media.MediaError as exc:
+        raise AssetIndexError("MEDIA_UNREADABLE", f"素材不可读：{exc}",
+                              "文件缺失或不是可解码的媒体；请重新上传")
+    if duration_ms is not None and int(duration_ms) > 0:
+        dur = int(duration_ms)
+    if dur <= 0:
+        return ShotPlan(duration_ms=0, spans=(), drafts=(), signals=(),  # type: ignore[arg-type]
+                        transcript_status=None, probe_status="FAILED",
+                        scene_meta={}, notes=("原片时长为 0，无法切分镜头",))
+
+    # ---- 2) 转写（先跑，因为语音边界是切分的一条输入）
+    tr = transcript
+    if tr is None and probe_audio and has_audio:
+        tr = asr.transcribe(src)
+    transcript_status = getattr(tr, "status", None)
+    if tr is not None and not getattr(tr, "succeeded", True):
+        failed_probes.append("transcribe")
+
+    # ---- 3) 切分（复用 P4 的 scdet；放宽阈值必须如实上报）
+    scenes = media.detect_scenes(src, threshold=(scene_threshold if scene_threshold
+                                                 is not None else media.DEFAULT_SCENE_THRESHOLD))
+    cuts = [c["at_ms"] for c in scenes.get("cuts", [])]
+    speech_spans = [{"start_ms": s.start_ms, "end_ms": s.end_ms} for s in getattr(tr, "segments", ())]
+    if scenes.get("relaxed"):
+        notes.append(f"场景切分阈值已放宽：{scenes.get('attempts')} "
+                     f"（放宽这件事必须可见，不静默换参）")
+    cut_producer = f"ffmpeg:scdet@{scenes.get('threshold')}"
+    if not scenes.get("ok"):
+        failed_probes.append("scene_detect")
+        notes.append(f"场景切分失败：{scenes.get('error')} ⇒ 退回整片一段（需人工调整边界）")
+
+    spans = contracts.merge_boundaries(
+        duration_ms=dur, cuts_ms=cuts,
+        speech_spans=[(s["start_ms"], s["end_ms"]) for s in speech_spans],
+        min_segment_ms=(min_segment_ms if min_segment_ms is not None
+                        else 1200))
+    if not spans:
+        spans = [(0, dur)]
+        notes.append("切分未产出任何区间 ⇒ 退回整片一段")
+
+    # ---- 4) 质量信号（整片扫一次，再按区间归属）
+    err_count, err_sample = _decode_errors(src)
+    if err_count < 0:
+        failed_probes.append("decode")
+        notes.append(f"解码检查未跑成：{err_sample}")
+    elif err_count:
+        signals.append(QualitySignal(
+            "DECODE_ERROR", SEV_BLOCKING, 0, dur,
+            {"error_lines": err_count, "sample": err_sample},
+            "ffmpeg -v error"))
+
+    # ⚠️ 一次解码同时取黑帧与冻结。rc != 0 时**两个列表都不可信** ——
+    #    空列表会被读成"没有黑帧、没有冻结"，而真相可能是"这趟根本没跑成"。
+    #    所以先把两条探测都标成失败，再尽力解析已拿到的部分。
+    black_iv, freeze_iv, qrc = _quality_pass(src)
+    if qrc != 0:
+        failed_probes.extend(["blackdetect", "freezedetect"])
+        notes.append(f"黑帧/冻结检测未跑成（ffmpeg 退出码 {qrc}）⇒ "
+                     "本次**不给出**「无黑帧 / 无冻结」的结论")
+
+    for s, e in black_iv:
+        end = dur if e < 0 else e
+        if qrc == 0 and end - s >= MIN_EVENT_MS:   # 转场黑场只有几毫秒，不当问题报
+            signals.append(QualitySignal(
+                "BLACK_FRAME", SEV_WARNING, s, end,
+                {"min_duration_s": 0.1, "pic_th": 0.98}, "ffmpeg:blackdetect"))
+
+    for s, e in freeze_iv:
+        end = dur if e < 0 else e
+        if qrc == 0 and end - s >= MIN_EVENT_MS:
+            signals.append(QualitySignal(
+                "FREEZE", SEV_WARNING, s, end,
+                {"noise": FREEZE_NOISE, "min_duration_s": FREEZE_MIN_DURATION_S},
+                "ffmpeg:freezedetect"))
+
+    if has_audio and probe_audio:
+        try:
+            level = media.audio_level(src, seconds=min(30, max(1, dur // 1000)))
+            mx = level.get("max_volume_db")
+            if isinstance(mx, (int, float)) and mx >= AUDIO_CLIPPING_MAX_DB:
+                signals.append(QualitySignal(
+                    "AUDIO_CLIPPING", SEV_WARNING, 0, dur,
+                    {"max_volume_db": mx, "threshold_db": AUDIO_CLIPPING_MAX_DB,
+                     "mean_volume_db": level.get("mean_volume_db")},
+                    "ffmpeg:volumedetect"))
+        except Exception as exc:                               # noqa: BLE001
+            failed_probes.append("audio_level")
+            notes.append(f"音频电平探测失败：{type(exc).__name__}: {exc}")
+
+        # 可懂度：**有音轨、电平不支持静音，转写却一个字都没给出来** ——
+        # 这正是 asr.py 里那条"可能是纯音乐无人声，也可能是漏识别"。它是
+        # 一个信号（交人复核），不是"这条片子没人声"的结论。
+        if transcript_status == "NO_SPEECH" and not getattr(tr, "silence_corroborated", False):
+            mean = ((getattr(tr, "audio_level", None) or {}).get("mean_volume_db"))
+            signals.append(QualitySignal(
+                "SPEECH_UNINTELLIGIBLE", SEV_WARNING, 0, dur,
+                {"transcript_status": transcript_status, "mean_volume_db": mean,
+                 "reason": "音轨有能量但未取得任何口播段：可能纯音乐，也可能漏识别"},
+                "whisper:small+volumedetect"))
+
+    # ---- 5) 模糊：逐镜头抽一帧算（blurdetect 只给整片均值，给不了逐段）
+    blur_by_index: dict[int, float | None] = {}
+    try:
+        import tempfile as _tf
+
+        from . import probe as _probe
+
+        base = Path(frames_dir) if frames_dir else Path(_tf.mkdtemp(prefix="dcc_shots_"))
+        base.mkdir(parents=True, exist_ok=True)
+        for idx, (a, b) in enumerate(spans):
+            fp = base / f"shot_{idx:03d}.jpg"
+            try:
+                ok = _probe.extract_frame(src, fp, time_sec=(a + (b - a) / 2) / 1000.0)
+            except Exception:                                  # noqa: BLE001
+                ok = False
+            blur_by_index[idx] = _blur_variance(fp) if ok else None
+    except Exception as exc:                                   # noqa: BLE001
+        failed_probes.append("blur")
+        blur_by_index = {}
+        notes.append(f"模糊检测失败：{type(exc).__name__}: {exc}")
+
+    # ---- 6) 组装
+    refs = map_transcripts_to_shots(spans, getattr(tr, "segments", ()))
+    drafts: list[ShotDraft] = []
+    for idx, (a, b) in enumerate(spans):
+        span_signals = [s for s in signals if _overlaps(s.start_ms, s.end_ms, a, b)]
+        bv = blur_by_index.get(idx) if blur_by_index else None
+        if blur_by_index:
+            if bv is None:
+                span_signals.append(QualitySignal(
+                    "BLUR_UNAVAILABLE", SEV_INFO, a, b,
+                    {"reason": "未取到该镜头画面帧，模糊**无法判定**（不等于不模糊）"},
+                    "asset_index:blur"))
+            elif bv < BLUR_LAPLACIAN_VAR_WARN:
+                span_signals.append(QualitySignal(
+                    "BLUR", SEV_WARNING, a, b,
+                    {"laplacian_var": round(bv, 3), "threshold": BLUR_LAPLACIAN_VAR_WARN,
+                     "analysis_width": BLUR_ANALYSIS_WIDTH},
+                    "cv2:laplacian"))
+        span_signals.sort(key=lambda s: (s.start_ms, s.kind))
+
+        ref = refs[idx]
+        tags: list[str] = []
+        # ``no_audio`` 说的是**容器事实**（这条片子有没有音轨），
+        # ``has_speech`` / ``silent`` 说的是**观测事实**（有没有落到口播句边界）。
+        # 两者维度不同，所以可以并存 —— 不写成 if/elif 那种互斥写法。
+        if not has_audio:
+            tags.append("no_audio")
+        if ref:
+            tags.append("has_speech")
+        elif has_audio:
+            tags.append("silent")
+        vid_list = list(dict.fromkeys(v for v in variant_ids if v))
+        if len(vid_list) > 1:
+            tags.append("multi_product")
+
+        quality = {
+            "signals": [s.to_dict() for s in span_signals],
+            "summary": {
+                "signal_count": len(span_signals),
+                "worst_severity": _worst_severity(span_signals),
+                "blur_laplacian_var": (round(bv, 3) if isinstance(bv, float) else None),
+                "has_speech": bool(ref),
+                "transcript_status": transcript_status,
+            },
+        }
+        status = SHOT_NEEDS_REVIEW if any(
+            s.severity in (SEV_WARNING, SEV_BLOCKING) for s in span_signals) else SHOT_READY
+        if not scenes.get("ok"):
+            status = SHOT_NEEDS_REVIEW
+        drafts.append(ShotDraft(
+            start_ms=a, end_ms=b, variant_ids=tuple(vid_list), tags=tuple(tags),
+            quality=quality, transcript_refs=ref, status=status,
+            boundary_producer=cut_producer if scenes.get("ok") else "fallback:whole_file"))
+
+    if failed_probes:
+        probe_status = "PARTIAL"
+        notes.append("以下探测未取得结果：" + "、".join(sorted(set(failed_probes))))
+    else:
+        probe_status = "OK" if scenes.get("ok") else "FAILED"
+
+    return ShotPlan(
+        duration_ms=dur, spans=tuple(spans), drafts=tuple(drafts),
+        signals=tuple(signals), transcript_status=transcript_status,
+        probe_status=probe_status,
+        scene_meta={"threshold": scenes.get("threshold"), "relaxed": bool(scenes.get("relaxed")),
+                    "attempts": scenes.get("attempts"), "cut_count": len(cuts),
+                    "cuts_ms": list(cuts)},
+        notes=tuple(notes))
+
+
+def _worst_severity(signals: Iterable[QualitySignal]) -> str | None:
+    order = {SEV_INFO: 1, SEV_WARNING: 2, SEV_BLOCKING: 3}
+    worst: str | None = None
+    for s in signals:
+        if worst is None or order.get(s.severity, 0) > order.get(worst, 0):
+            worst = s.severity
+    return worst
+
+
+# ------------------------------------------------------------------ 落库
+def replace_shots_for_asset(
+    db, *, asset: Asset, plan: ShotPlan, preserve_human: bool = True,
+) -> list[Any]:
+    """把一条素材的镜头整体写库（删旧插新）。
+
+    ⚠️ ``preserve_human=True``（默认）时，``boundary_producer`` 以 ``human:`` 开头的
+    镜头**原样保留**（不删不覆盖）—— 主 PRD §8：「分镜自动检测并非真值，用户可调整
+    边界」。重跑自动切分把人工调好的边界冲掉，是这条规则最容易踩的反面。
+    """
+    from ..models import AssetShot
+
+    existing = (db.query(AssetShot)
+                .filter(AssetShot.asset_id == asset.id)
+                .order_by(AssetShot.start_ms.asc(), AssetShot.id.asc())
+                .all())
+    kept: list[Any] = []
+    for row in existing:
+        if preserve_human and (row.boundary_producer or "").startswith(HUMAN_BOUNDARY_PREFIX):
+            kept.append(row)
+            continue
+        db.delete(row)
+    db.flush()
+
+    for d in plan.drafts:
+        # 与人工保留的镜头**整体重合**的自动段跳过：否则会出现"人工段 + 原样自动段"
+        # 两条完全相同的区间，界面上一段镜头显示两次。
+        if any(r.start_ms == d.start_ms and r.end_ms == d.end_ms for r in kept):
+            continue
+        db.add(AssetShot(
+            id=_new_id(), asset_id=asset.id,
+            start_ms=d.start_ms, end_ms=d.end_ms,
+            source_duration_ms=plan.duration_ms,
+            variant_ids=list(d.variant_ids), tags=list(d.tags),
+            quality=d.quality, transcript_refs=[dict(t) for t in d.transcript_refs],
+            status=d.status, boundary_producer=d.boundary_producer, version=1,
+            created_at=_utcnow(), updated_at=_utcnow()))
+    db.flush()
+    return list_shots(db, asset.id)
+
+
+def list_shots(db, asset_id: int) -> list[Any]:
+    """按时间顺序读回一条素材的镜头。"""
+    from ..models import AssetShot
+
+    return (db.query(AssetShot)
+            .filter(AssetShot.asset_id == asset_id)
+            .order_by(AssetShot.start_ms.asc(), AssetShot.id.asc())
+            .all())
+
+
+def get_shot(db, shot_id: str) -> Any:
+    from ..models import AssetShot
+
+    return db.get(AssetShot, shot_id)
+
+
+def update_shot(
+    db, *, shot: Any, expected_version: int,
+    start_ms: int | None = None, end_ms: int | None = None,
+    variant_ids: Iterable[str] | None = None,
+    status: str | None = None, actor: str | None = None,
+) -> Any:
+    """人工调整镜头（契约 §11 ``PATCH /shots/{id}``）。
+
+    契约给的入参是「区间、variant_ids、确认状态、expected_version」，行为是
+    「**重新验证时长与身份**」。逐项落法：
+
+    - **重新验证时长** —— 现场**重新探测原片**取当前时长，而不是信数据库里那个
+      可能已经过期的 ``source_duration_ms``。文件被换掉时，旧的越界区间必须当场
+      报错，而不是靠一个陈旧的时长"通过校验"。校验通过后再把新时长写回去。
+    - **重新验证身份** —— ``variant_ids`` 走 ``assert_variants_exist``，
+      不存在的规格**拒绝**（不静默丢弃）。
+    - ``expected_version`` —— 乐观并发。版本不符即 ``SHOT_VERSION_CONFLICT``，
+      **不覆盖**别人的改动。
+
+    ⚠️ 区间一旦改动，``boundary_producer`` 记为 ``human:<actor>`` 并 ``version+1``
+    （主 PRD §8「调整产生新版本」）。
+    """
+    from ..models import AssetShot
+
+    if shot is None:
+        raise AssetIndexError("SHOT_NOT_FOUND", f"镜头 {getattr(shot, 'id', None)} 不存在")
+    if int(expected_version) != int(shot.version):
+        raise AssetIndexError(
+            "SHOT_VERSION_CONFLICT",
+            f"镜头已被改动：期望版本 {expected_version}，当前版本 {shot.version}",
+            "请刷新后基于最新版本重新提交")
+
+    asset = db.get(Asset, shot.asset_id)
+    if asset is None:
+        raise AssetIndexError("ASSET_NOT_FOUND", f"镜头所属素材 {shot.asset_id} 不存在")
+
+    # ---- 重新验证时长（**现场探测**，不信旧值）
+    from .multimodal import media as _media
+    try:
+        fresh_ms = int(_media.probe_streams(Path(asset.file_path))["duration_ms"])
+    except Exception as exc:                                   # noqa: BLE001
+        raise AssetIndexError(
+            "MEDIA_UNREADABLE", f"原片不可读，无法重新验证时长：{exc}",
+            "文件可能已被移动或损坏")
+    if fresh_ms <= 0:
+        raise AssetIndexError("MEDIA_UNREADABLE", "原片时长探测为 0，无法验证区间")
+
+    new_start = int(shot.start_ms if start_ms is None else start_ms)
+    new_end = int(shot.end_ms if end_ms is None else end_ms)
+    if new_start < 0 or new_end <= new_start:
+        raise AssetIndexError(
+            "SHOT_TIME_INVALID",
+            f"镜头区间非法：{new_start} → {new_end}（要求 0 ≤ start < end）")
+    if new_end > fresh_ms:
+        raise AssetIndexError(
+            "SHOT_TIME_OUT_OF_RANGE",
+            f"镜头区间 {new_start}–{new_end}ms 超出原片时长 {fresh_ms}ms",
+            "时间必须包含于原文件")
+
+    new_variants: list[str] | None = None
+    if variant_ids is not None:
+        new_variants = assert_variants_exist(db, variant_ids)
+
+    if status is not None:
+        if status not in SHOT_STATUSES:
+            raise AssetIndexError(
+                "UNKNOWN_SHOT_STATUS", f"未知镜头状态 {status!r}",
+                f"允许值：{sorted(SHOT_STATUSES)}")
+
+    boundary_changed = (new_start != int(shot.start_ms)) or (new_end != int(shot.end_ms))
+    shot.start_ms, shot.end_ms = new_start, new_end
+    shot.source_duration_ms = fresh_ms
+    if new_variants is not None:
+        shot.variant_ids = list(new_variants)
+        tags = [t for t in (shot.tags or []) if t != "multi_product"]
+        if len(new_variants) > 1:
+            tags.append("multi_product")
+        shot.tags = tags
+    if status is not None:
+        shot.status = status
+    if boundary_changed:
+        shot.boundary_producer = f"{HUMAN_BOUNDARY_PREFIX}{(actor or 'unspecified').strip() or 'unspecified'}"
+        # 区间变了 ⇒ 落在里面的口播归属也要重算（否则"口播边界"指向旧区间）
+        shot.transcript_refs = [dict(t) for t in
+                                map_transcripts_to_shots([(new_start, new_end)],
+                                                         shot.transcript_refs or [])[0]]
+    shot.version = int(shot.version) + 1
+    shot.updated_at = _utcnow()
+    db.flush()
+    return shot
+
+
+def assert_shot_ready_for_production(shot: Any) -> None:
+    """镜头能否进入生产（P6 选材的钩子）。
+
+    T21「**低质片保留但不可静默当合格**」的落点：镜头照原样留在库里，
+    但 ``EXCLUDED`` 与 ``NEEDS_REVIEW``（即探测到了 WARNING/BLOCKING 信号、
+    或探测本身没跑成）**都不能**被当成可用镜头静默选走。
+
+    ⚠️ **职责边界**：这里只判"这个镜头自己够不够格"，
+    **不判**素材级的来源/身份（那是 ``check_assets_for_production``），
+    也**不判**"静音的镜头能不能顶替必需口播段落"（那是内容任务书/P6 的职责 ——
+    同一个静音特写镜头，用在"佩戴展示"上合法、用在"必需口播"上非法，
+    这个判断离不开"它被用在哪一段"）。
+    """
+    if shot is None:
+        raise AssetIndexError("SHOT_NOT_FOUND", "镜头不存在")
+    if shot.status == SHOT_EXCLUDED:
+        raise AssetIndexError(
+            "SHOT_EXCLUDED", f"镜头 {shot.id} 已被排除，不可用于生产",
+            "在素材库里改回可用区间，或换一个镜头")
+    if shot.status != SHOT_READY:
+        worst = ((shot.quality or {}).get("summary") or {}).get("worst_severity")
+        kinds = [s.get("kind") for s in ((shot.quality or {}).get("signals") or [])]
+        raise AssetIndexError(
+            "SHOT_NOT_READY",
+            f"镜头 {shot.id} 状态为 {shot.status}（最差信号 {worst}：{kinds}）",
+            "先在素材库里确认该区间可用或已排除；低质镜头不得静默当合格")
+
+
 __all__ = [
     "AssetIndexError",
     "AssetProductionDecision",
+    "AUDIO_CLIPPING_MAX_DB",
+    "BLUR_ANALYSIS_WIDTH",
+    "BLUR_LAPLACIAN_VAR_WARN",
+    "FREEZE_MIN_DURATION_S",
+    "FREEZE_NOISE",
     "HASH_ALGO",
+    "HUMAN_BOUNDARY_PREFIX",
     "IDENTITY_CANDIDATE",
     "IDENTITY_CONFIRMED",
     "IDENTITY_STATES",
     "IDENTITY_UNASSIGNED",
+    "MIN_EVENT_MS",
     "PRODUCTION_FORBIDDEN_RIGHTS",
+    "QUALITY_KINDS",
     "RIGHTS_SCOPES",
+    "SEV_BLOCKING",
+    "SEV_INFO",
+    "SEV_WARNING",
+    "SHOT_EXCLUDED",
+    "SHOT_NEEDS_REVIEW",
+    "SHOT_READY",
+    "SHOT_STATUSES",
+    "QualitySignal",
+    "ShotDraft",
+    "ShotPlan",
+    "assert_shot_ready_for_production",
     "assert_variants_exist",
     "check_assets_for_production",
     "compute_content_hash",
     "confirm_binding",
     "declare_candidates",
     "find_by_content_hash",
+    "get_shot",
     "identity_state",
     "list_bindings",
+    "list_shots",
+    "map_transcripts_to_shots",
+    "plan_shots",
+    "replace_shots_for_asset",
     "unbind_binding",
+    "update_shot",
     "validate_rights_scope",
 ]

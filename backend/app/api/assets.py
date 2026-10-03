@@ -33,6 +33,40 @@ def _parse_shot_at(raw: str | None):
             400, f"拍摄时间 {text!r} 无法解析，请用 ISO 格式（如 2026-10-03 或 2026-10-03T14:30:00）")
 
 
+def _segment_shots(db: Session, asset: Asset, *, force: bool = False) -> dict:
+    """入库时切镜头 + 探质量 + 归口播边界（契约 §3 ``asset_shots``；P5.2）。
+
+    ``force=False``（默认）时，已切过镜头的素材**不重切** —— 重切会冲掉人工调过的
+    边界（``replace_shots_for_asset`` 只保留 ``human:`` 前缀的那些，但没必要的
+    重跑仍是浪费）。重复导入同一份文件时，如果上一次没切成功（比如转写器当时
+    不可用），这一次会补上 —— 这正是 T21「重复导入同一文件」该有的行为。
+
+    ⚠️ **失败不吞、也不让整个上传失败**：切镜头是入库的**附加**动作，
+    素材本身已经合法落库。失败如实记进返回值，界面照它提示"重新导入以补齐索引"。
+    """
+    from ..services import asset_index
+
+    if not force and asset_index.list_shots(db, asset.id):
+        return {"ok": True, "skipped": "already_indexed",
+                "shot_count": len(asset_index.list_shots(db, asset.id))}
+    declared = [b["variant_id"] for b in asset_index.list_bindings(db, asset.id)]
+    try:
+        plan = asset_index.plan_shots(asset.file_path, variant_ids=declared)
+        shots = asset_index.replace_shots_for_asset(db, asset=asset, plan=plan)
+        return {
+            "ok": True, "probe_status": plan.probe_status,
+            "shot_count": len(shots),
+            "transcript_status": plan.transcript_status,
+            "scene_meta": plan.scene_meta,
+            "notes": list(plan.notes),
+        }
+    except asset_index.AssetIndexError as exc:
+        return {"ok": False, "code": exc.code, "message": exc.message}
+    except Exception as exc:                                    # noqa: BLE001
+        return {"ok": False, "code": "SHOT_INDEX_FAILED",
+                "message": f"{type(exc).__name__}: {exc}"}
+
+
 @router.post("/assets/upload")
 def upload_asset(
     file: UploadFile = File(...),
@@ -98,6 +132,9 @@ def upload_asset(
             evidence={"source": "upload_candidate", "original_filename": file.filename})
         db.commit()
         db.refresh(existing)
+        # 上一次可能没切成功（例如转写器当时不可用）⇒ 这次补齐索引（已有则不重切）
+        shots_info = _segment_shots(db, existing)
+        db.commit()
         return {"ok": True, "data": {
             "asset": existing.to_dict(with_paths=True),
             "deduplicated": True,
@@ -105,6 +142,7 @@ def upload_asset(
             "auto_tag": None,
             "bindings": asset_index.list_bindings(db, existing.id),
             "identity_state": asset_index.identity_state(db, existing.id),
+            "shots": shots_info,
         }}
 
     asset = Asset(filename=file.filename or safe_name,
@@ -125,6 +163,8 @@ def upload_asset(
                                        evidence={"source": "upload_candidate"})
         db.commit()
         db.refresh(existing)
+        shots_info = _segment_shots(db, existing)
+        db.commit()
         return {"ok": True, "data": {
             "asset": existing.to_dict(with_paths=True),
             "deduplicated": True,
@@ -132,6 +172,7 @@ def upload_asset(
             "auto_tag": None,
             "bindings": asset_index.list_bindings(db, existing.id),
             "identity_state": asset_index.identity_state(db, existing.id),
+            "shots": shots_info,
         }}
     db.refresh(asset)
 
@@ -157,12 +198,19 @@ def upload_asset(
 
     db.commit()
     db.refresh(asset)
+
+    # P5：入库即建镜头索引（切分 + 质量信号 + 口播句边界）。
+    # 这是本接口**最重**的一步（整片解码 + 转写），耗时随片长增长，已如实写进报告。
+    shots_info = _segment_shots(db, asset)
+    db.commit()
+    db.refresh(asset)
     return {"ok": True, "data": {
         "asset": asset.to_dict(with_paths=True),
         "deduplicated": False,
         "auto_tag": result,
         "bindings": asset_index.list_bindings(db, asset.id),
         "identity_state": asset_index.identity_state(db, asset.id),
+        "shots": shots_info,
     }}
 
 

@@ -2,10 +2,24 @@
 
 PRD：口播素材转写 → 字幕烧录到成片。失败时返回空段（成片不阻塞）。
 """
+import os
 import threading
 from pathlib import Path
 
 from .. import config
+
+# ⚠️ **默认离线**：本项目的转写一律用**本机缓存**的模型。
+#
+# 2026-10-03 实测根因：不设 ``HF_HUB_OFFLINE`` 时，模型缓存缺失（或 hub 解析
+# 走网络）的进程会去 huggingface 下载 —— 在受限网络里表现为**先长时间挂起、
+# 再抛 ProxyError: 502 Bad Gateway**，而不是一条干脆的"模型不可用"。
+# 那既拖垮上传接口（镜头索引要转写），又让"转写器不可用"这件事看起来像网络抖动。
+#
+# 用 ``setdefault``：显式设 ``HF_HUB_OFFLINE=0`` 仍可放开（首次准备缓存时用）。
+# 必须在 ``huggingface_hub`` 被导入**之前**设置 —— 它在模块级读这两个变量，
+# 而 ``faster_whisper`` 在本文件里是**懒加载**的，所以此处是安全的更早位置。
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
 _WHISPER_MODEL = "small"  # 中文口播 small 足够（速度/准确率平衡）
 
