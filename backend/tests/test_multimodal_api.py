@@ -382,6 +382,56 @@ def test_breakdown_force_changes_idempotency_key(client, db_session, tmp_path):
     assert sorted(j.id for j in _breakdown_jobs()) == sorted([j1, forced["job_id"]])
 
 
+def test_force_idempotency_key_fits_the_jobs_column(client, db_session, tmp_path):
+    """`force` 换出来的幂等键必须**放得进 `jobs.idempotency_key`**。
+
+    ⚠️ 这条是 2026-10-03 在**真 PG** 上撞出来的：`force=true` 提交拆解返回 **500**，
+    堆栈是 `StringDataRightTruncation ... 值太长了(128)` —— 键实际 144 字符：
+
+        f"{reference_id}:{expected}:force:{uuid4()}" = 36 + 1 + 64 + 7 + 36
+
+    **旧用例为什么红不出来**：隔离测试跑 SQLite，而 SQLite **不校验 VARCHAR 长度**，
+    144 字符照样写进去 ⇒ 全套用例绿、线上必炸。这是"测试环境比生产宽松"的老坑。
+
+    所以这里**不写死 128**，而是从模型的列定义取真值（写死的数字一定会烂、烂了没信号）。
+    另配一条**反向对照**：证明不收缩的原始键确实超宽，否则这条用例是空断言。
+    """
+    from uuid import uuid4
+
+    from sqlalchemy import select
+
+    col = models.Job.__table__.c.idempotency_key
+    limit = col.type.length
+    assert isinstance(limit, int) and limit > 0, "列宽必须是具体数字，否则这条用例没有约束力"
+
+    with db_session as db:
+        ref = _seed_reference(db, vid="SYN-KEY-LEN")
+        db.commit()
+        ref_id = ref.id
+    _place_and_acquire(client, tmp_path, "SYN-KEY-LEN")
+
+    # 反向对照：按旧写法拼出来的原始键**确实**超宽 —— 否则下面断言的都是小事
+    raw = f"{ref_id}:{'a' * 64}:force:{uuid4()}"
+    assert len(raw) > limit, (
+        f"原始键只有 {len(raw)} 字符、没超过列宽 {limit} ⇒ 这条用例证明不了任何事")
+
+    resp = client.post(f"/api/v1/references/{ref_id}/breakdown",
+                       json={"input_version": 1, "force": True})
+    assert resp.status_code == 200, f"force 提交不该 5xx：{resp.status_code} {resp.text}"
+
+    from app.database import SessionLocal
+    with SessionLocal() as s:
+        keys = s.execute(select(models.Job.idempotency_key)).scalars().all()
+    assert keys, "force 提交必须真的建了一条作业（否则下面在空集上断言）"
+    for k in keys:
+        assert len(k) <= limit, f"幂等键 {len(k)} 字符 > 列宽 {limit}：真库上这一条会 500"
+
+    # force 两次必须得到**不同**作业：收窄键不能把两次重拆并成一次
+    second = client.post(f"/api/v1/references/{ref_id}/breakdown",
+                         json={"input_version": 1, "force": True}).json()
+    assert second["job_id"] != resp.json()["job_id"], "两次 force 被并成了同一条作业"
+
+
 # ================================================================== 时间轴视图
 
 def test_breakdown_view_separates_observation_inference_and_unresolved(

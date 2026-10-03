@@ -41,6 +41,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 from pathlib import Path
 from typing import Any
@@ -66,6 +67,32 @@ router = APIRouter(prefix="/api/v1", tags=["multimodal"])
 
 def _err(status: int, code: str, message: str) -> HTTPException:
     return HTTPException(status_code=status, detail={"code": code, "message": message})
+
+
+#: `jobs.idempotency_key` 是 `String(128)`（`models.py` 的 Job 定义）。
+JOB_KEY_MAX = 128
+
+
+def _fit_job_key(key: str) -> str:
+    """把幂等键压进 `jobs.idempotency_key` 的 128 字符列宽。
+
+    ⚠️ 这不是"防御性编程"，是**生产实测**出来的：2026-10-03 在真 PG 上
+    `force=true` 提交拆解直接 **500** ——
+
+        f"{reference_id}:{expected}:force:{uuid4()}"
+        = 36 + 1 + 64 + 7 + 36 = **144 > 128** ⇒ StringDataRightTruncation
+
+    即"重新拆一次"这个按钮在**真库上 100% 不可用**。而隔离测试用 SQLite，
+    **不校验 VARCHAR 长度** ⇒ 套件全绿、线上必炸。这正是本项目反复栽的
+    "测试环境比生产宽松 ⇒ 断言在错误的地方通过"。
+
+    超长就退化成整串的 sha256（`sha256:` + 64 hex = 71 字符）：
+    键仍是"内容 + 随机数"的确定性函数，`force` 要的唯一性由那串随机数保证，
+    收窄不改变语义；两种写法都只用 ASCII，长度上界可算。
+    """
+    if len(key) <= JOB_KEY_MAX:
+        return key
+    return "sha256:" + hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
 def _reference_or_404(db, reference_id: str) -> models.ReferenceVideo:
@@ -236,8 +263,12 @@ def start_breakdown(reference_id: str, body: BreakdownIn | None = None) -> dict[
     #
     # `force` 必须换键，否则"强制重拆"会被幂等去重挡回去 ——
     # 那会让界面上的"重新拆一次"按钮变成一个静默的空操作。
+    #
+    # ⚠️ 拼完必须过 `_fit_job_key`：`{ref}:{sha}:force:{uuid4}` = 144 字符，
+    # **超过列宽 128** ⇒ 真 PG 上 500（详见 `_fit_job_key` 的 docstring）。
     base_key = f"{reference_id}:{expected}"
     key = base_key if not body.force else f"{base_key}:force:{uuid4()}"
+    key = _fit_job_key(key)
 
     store_ = job_runtime.get_store()
     job_reused = store_.find_by_key("breakdown", key) is not None
