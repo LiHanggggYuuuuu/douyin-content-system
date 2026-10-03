@@ -409,3 +409,122 @@ def test_loop_can_restart_after_the_previous_one_finished(env):
     worker.stop(timeout=5)
 
     assert ran, "重起之后循环必须继续干活（否则作业会静默停在队列里）"
+
+
+# --------------------------------------------------------------- 中断复原（批次 9）
+# 背景：`INTERRUPTED` 是**过渡态**，不是可长期停留的状态（`next_queued` 只认
+# `QUEUED`，UI 对 `INTERRUPTED` 的 `available_actions` 也是空的 ⇒ 用户看不到出路）。
+# 产生它的路径有三条，其中**运行期 reap** 与 **handler 自己发现丢租约** 两条
+# 修复前没有任何复原入口 ⇒ 作业永久搁浅（2026-10-03 生产实测）。
+def test_run_pending_recovers_job_reaped_at_runtime(env):
+    """运行期被 reap 成 `INTERRUPTED` 的作业必须被复原回队列并跑完。
+
+    复刻生产实测的时序：作业被上一个 worker 取走（`RUNNING`）后进程被杀，
+    新 worker **启动时租约还没到期**（`reaped=[]`），等它到期时收割发生在
+    **运行期** `run_pending` 里 —— 这正是修复前只 reap、不 recover 的那条路径。
+    """
+    store, clock = env
+    ran: list[str] = []
+    job_id = store.create("breakdown", {})
+    store.claim(job_id, "dead-worker")            # 上一个 worker 取走后被杀
+
+    worker = _worker(store, {"breakdown": lambda ctx: ran.append(ctx.job_id)})
+    startup = worker.recover_on_startup()         # 租约未过期 ⇒ 什么都没收割到
+    assert startup["reaped"] == []
+    assert store.get(job_id).status == JobStatus.RUNNING
+
+    clock.advance(LEASE_SECONDS + 1)              # 租约到期，此后由运行期收割
+    done = worker.run_pending("breakdown")
+
+    assert store.get(job_id).status == JobStatus.SUCCEEDED, \
+        "运行期收割出来的 INTERRUPTED 必须被复原回队列并跑完（修复前停在 INTERRUPTED）"
+    assert ran == [job_id]
+    assert done == [job_id]
+
+
+def test_run_pending_sends_side_effect_interrupt_to_human(env):
+    """运行期收割若落在副作用阶段，必须交人工，**不得**自动重跑。"""
+    store, clock = env
+    stage = sorted(SIDE_EFFECT_STAGES)[0]
+    ran: list[str] = []
+    job_id = store.create("compose", {})
+    store.claim(job_id, "dead-worker")
+    store.begin_stage(job_id, "dead-worker", stage, store.get(job_id).input_hash)
+
+    clock.advance(LEASE_SECONDS + 1)
+    _worker(store, {"compose": lambda ctx: ran.append(ctx.job_id)}).run_pending("compose")
+
+    job = store.get(job_id)
+    assert job.status == JobStatus.WAITING_INPUT
+    assert job.error_code == "EXTERNAL_RESULT_UNKNOWN"
+    assert ran == [], "外部请求可能已发出，副作用阶段不得被自动重跑"
+
+
+def test_startup_recovery_rescues_pre_existing_interrupted_job(env):
+    """启动前就已躺在 `INTERRUPTED` 里的历史遗留作业也要被救回。
+
+    修复前 `recover_on_startup` 只遍历**本次 `reaped` 的 id** ⇒ 对一个已经不是
+    `RUNNING`（因而本轮 reap 不到）的 `INTERRUPTED` 作业无能为力 —— 无论重启多少次。
+    """
+    store, clock = env
+    job_id = store.create("breakdown", {})
+    store.claim(job_id, "dead-worker")
+    clock.advance(LEASE_SECONDS + 1)
+    assert store.reap_expired() == [job_id]       # 已被收割、正躺在 INTERRUPTED
+    assert store.get(job_id).status == JobStatus.INTERRUPTED
+
+    outcome = _worker(store, {"breakdown": lambda ctx: None}).recover_on_startup()
+
+    assert outcome["reaped"] == []                # 本轮 reap 不到（它不再是 RUNNING）
+    assert outcome["requeued"] == [job_id]
+    assert store.get(job_id).status == JobStatus.QUEUED
+
+
+def test_resolve_interrupted_is_idempotent(env):
+    """反复调用不得把已在 `QUEUED` 的作业再动一次。
+
+    `recover_interrupted()` 自带 `status == INTERRUPTED` 条件，第二次调用
+    `list_interrupted()` 已经查不到它 ⇒ 空跑，不产生任何状态扰动。
+    """
+    store, clock = env
+    job_id = store.create("breakdown", {})
+    store.claim(job_id, "dead-worker")
+    clock.advance(LEASE_SECONDS + 1)
+    store.reap_expired()
+
+    worker = _worker(store, {"breakdown": lambda ctx: None})
+    first = worker.resolve_interrupted("breakdown")
+    assert first == {"requeued": [job_id], "waiting_input": []}
+    assert store.get(job_id).status == JobStatus.QUEUED
+
+    second = worker.resolve_interrupted("breakdown")
+    assert second == {"requeued": [], "waiting_input": []}
+    assert store.get(job_id).status == JobStatus.QUEUED
+
+
+def test_resolve_interrupted_does_not_resurrect_cancelled_jobs(env):
+    """被取消的作业不得被复原成可重跑 —— 用户的取消意图优先于崩溃恢复。"""
+    store, _ = env
+    job_id = store.create("breakdown", {})
+    store.claim(job_id, "dead-worker")
+    store.request_cancel(job_id)                  # RUNNING ⇒ CANCEL_REQUESTED
+
+    outcome = _worker(store, {"breakdown": lambda ctx: None}).resolve_interrupted("breakdown")
+
+    assert outcome == {"requeued": [], "waiting_input": []}
+    assert store.get(job_id).status == JobStatus.CANCEL_REQUESTED
+
+
+def test_run_pending_leaves_running_job_with_live_lease_alone(env):
+    """租约仍有效的 `RUNNING` 作业不得被收割，也不得被复原动到。"""
+    store, _ = env
+    ran: list[str] = []
+    job_id = store.create("breakdown", {})
+    store.claim(job_id, "alive-worker")
+
+    _worker(store, {"breakdown": lambda ctx: ran.append(ctx.job_id)}).run_pending("breakdown")
+
+    job = store.get(job_id)
+    assert job.status == JobStatus.RUNNING
+    assert job.owner_token == "alive-worker"
+    assert ran == []

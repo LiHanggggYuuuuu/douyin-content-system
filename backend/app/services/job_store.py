@@ -718,6 +718,26 @@ class JobStore:
             s.commit()
             return values["status"] if res.rowcount == 1 else None
 
+    def list_interrupted(self, job_type: str | None = None) -> list[str]:
+        """处于 ``INTERRUPTED`` 的作业 id（最旧在前）。
+
+        ⚠️ ``INTERRUPTED`` 是一个**过渡态**，不是一个可以长期停留的状态：
+        ``recover_interrupted()`` 负责把它送到 ``QUEUED``（可幂等重跑）或
+        ``WAITING_INPUT``（交人工）。**留在那里就等于进了死胡同** ——
+        ``next_queued()`` 只认 ``QUEUED``，而 UI 的 ``available_actions``
+        对 ``INTERRUPTED`` 也是空的（既不能取消也不能重试），用户看不到任何出路。
+
+        存在的理由：产生 ``INTERRUPTED`` 的路径**不止一条**（启动收割、运行期收割、
+        handler 自己发现丢租约），只跟着其中一条做复原，另外两条就会滞留下来。
+        以"扫库里全部"为准既覆盖全部路径、又天然幂等。
+        """
+        with self._session_factory() as s:
+            stmt = sa.select(Job.id).where(Job.status == JobStatus.INTERRUPTED)
+            if job_type is not None:
+                stmt = stmt.where(Job.type == job_type)
+            return list(s.execute(
+                stmt.order_by(Job.created_at, Job.id)).scalars().all())
+
     # ----------------------------------------------------------- 人工放行
     def requeue_waiting_input(self, job_id: str, *, input_payload: Any = None) -> bool:
         """人工处理后放回队列；可同时替换输入（随后重新校验输入哈希）。"""

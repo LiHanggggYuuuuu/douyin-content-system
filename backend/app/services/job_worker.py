@@ -181,9 +181,12 @@ class JobWorker:
 
     # ----------------------------------------------------------- 批量
     def run_pending(self, job_type: str, *, max_jobs: int = 5) -> list[str]:
-        """推进该类型的待办作业；先做一次到期提升与过期收割。"""
+        """推进该类型的待办作业；先做一次到期提升、过期收割与中断复原。"""
         self._store.promote_due_retries()
         self._store.reap_expired()
+        # ⚠️ 收割之后**必须紧跟复原**。只 reap 不 recover 会造出永久搁浅的 `INTERRUPTED`
+        # （2026-10-03 生产实测，详见 `resolve_interrupted` 的 docstring）。
+        self.resolve_interrupted(job_type)
 
         done: list[str] = []
         for _ in range(max_jobs):
@@ -212,19 +215,33 @@ class JobWorker:
             done.append(job_id)
         return done
 
-    # ----------------------------------------------------------- 启动恢复
-    def recover_on_startup(self) -> dict[str, list[str]]:
-        """启动时的一次性恢复扫描。
+    # ----------------------------------------------------------- 中断复原
+    def resolve_interrupted(self, job_type: str | None = None) -> dict[str, list[str]]:
+        """把库里所有 ``INTERRUPTED`` 作业"复原"掉：可幂等重跑 ⇒ 回队列；否则交人工。
 
-        顺序重要：先把到期的重试放回队列，再收割过期租约 —— 否则一个刚过期的
-        作业可能同时被两条路径处理。
+        ⚠️ **为什么以"扫库里全部 `INTERRUPTED`"为准，而不是"只处理本次 reap 返回的 id"**
+
+        产生 `INTERRUPTED` 的路径有**三条**，只跟其中一条，另外两条就会永久搁浅：
+
+        | 路径 | 谁造成的 | 修复前的行为 |
+        |---|---|---|
+        | ① 启动恢复时的过期租约收割 | `recover_on_startup` → `reap_expired` | ✅ 有跟复原 |
+        | ② **运行期**的过期租约收割 | `run_pending` → `reap_expired` | ❌ 只 reap、不 recover |
+        | ③ handler 自己发现丢了租约而后停手 | `execute` → `mark_succeeded` 被拒 | ❌ 没人管 |
+
+        2026-10-03 生产实测命中的是 ②：作业在上一个 worker 被杀前被取走（`RUNNING`），
+        新 worker 启动时**租约还没到期**（`reaped=[]`），等它到期时收割发生在**运行期**
+        ⇒ 状态停在 `INTERRUPTED`；而 `next_queued()` 只取 `QUEUED`、UI 的
+        `available_actions` 又是空 ⇒ **队列里再也捞不回来**，重启也救不回
+        （它已经不是 `RUNNING`，`reap_expired` 不会再返回它）。
+
+        按"扫全部"来做还顺手解决两件事：**历史遗留的搁浅作业能被救回**（③ 也覆盖了），
+        且天然**幂等** —— `recover_interrupted()` 自带 `status == INTERRUPTED` 条件，
+        重复调用只会让 rowcount 变 0，不会把已在 `QUEUED` 的作业再动一次。
         """
-        promoted = self._store.promote_due_retries()
-        reaped = self._store.reap_expired()
-
         requeued: list[str] = []
         waiting: list[str] = []
-        for job_id in reaped:
+        for job_id in self._store.list_interrupted(job_type):
             job = self._store.get(job_id)
             stage = (job.active_stage if job else None) or ""
             resumable = stage not in self._side_effect_stages
@@ -239,8 +256,29 @@ class JobWorker:
                 requeued.append(job_id)
             elif status == JobStatus.WAITING_INPUT:
                 waiting.append(job_id)
+        if requeued or waiting:
+            logger.info("中断作业复原 | type=%s requeued=%s waiting=%s",
+                        job_type or "*", requeued, waiting)
+        return {"requeued": requeued, "waiting_input": waiting}
 
-        if reaped or promoted:
+    # ----------------------------------------------------------- 启动恢复
+    def recover_on_startup(self) -> dict[str, list[str]]:
+        """启动时的一次性恢复扫描。
+
+        顺序重要：先把到期的重试放回队列，再收割过期租约 —— 否则一个刚过期的
+        作业可能同时被两条路径处理。
+        """
+        promoted = self._store.promote_due_retries()
+        reaped = self._store.reap_expired()
+
+        # 复原走**同一个入口**（`job_type=None` ⇒ 覆盖全部类型）：
+        # ① 本次 reap 出来的会被立刻复原；② 启动前就已 `INTERRUPTED` 的历史遗留作业也被一起救回
+        # （旧写法只遍历 `reaped`，对"已经躺在 `INTERRUPTED` 里"的作业无能为力）。
+        resolved = self.resolve_interrupted(None)
+        requeued = resolved["requeued"]
+        waiting = resolved["waiting_input"]
+
+        if reaped or promoted or requeued or waiting:
             logger.info("启动恢复 | promoted=%s reaped=%s requeued=%s waiting=%s",
                         promoted, reaped, requeued, waiting)
         return {"promoted": promoted, "reaped": reaped,
