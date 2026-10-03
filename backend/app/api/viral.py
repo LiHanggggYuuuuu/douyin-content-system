@@ -5,6 +5,7 @@
 import json
 import shutil
 import subprocess
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -183,6 +184,53 @@ def _download_and_verify(src: str, dest: Path) -> tuple[bool, str]:
     return _verify_video_file(dest)
 
 
+def _run_captured(cmd: list[str], *, timeout: float, env: dict, tag: str) -> tuple[int | None, str, str]:
+    """跑一条 agent-browser 子命令，把 stdout/stderr **落到文件**再读回。
+
+    返回 ``(rc（None=超时/异常）, stdout, 说明)``。
+
+    ⚠️ 为什么**不用** ``capture_output=True``（2026-10-04 实测出来的生产挂死）
+    -----------------------------------------------------------------------
+    agent-browser 是**客户端 + 守护进程**两段式：客户端把命令转给守护进程，
+    **守护进程是 detached 子进程，并且继承了客户端的 stdout 写端**。于是：
+
+    1. 读端永远等不到 EOF —— 守护进程不退出，写端就不关；
+    2. **致命的一步**：CPython 的 ``subprocess.run`` 在超时后，Windows 分支会
+       ``process.kill()`` 之后**再调一次 ``process.communicate()`` 去收尸**，
+       而**那一次调用没有任何超时保护**。管道被守护进程占着 ⇒ 它在那里永久阻塞
+       ⇒ 写多少 ``timeout=`` 都形同虚设。
+
+    实测物证：
+      * ``p5/evidence/_poc_dl/dl_poc/logs/e2e.log`` 停在 POST 之后**不再前进**，
+        而该路径上每一步都写了 ``timeout=120``；
+      * ``_prove_timeout_hang.py`` 用**完全相同的调用形态**证明 25s 的 timeout
+        挡不住它（见 ``dl_poc/logs/prove_timeout_hang.json``）；
+      * 反证：把同一条命令的 shell 侧管道（``| head -3``）去掉、只用 ``> 文件``
+        重定向，新会话 ``open`` 抖音 **4 秒就 rc=0 返回**（``dl_poc/logs/pipe_test.log``）。
+
+    改成文件重定向后，父进程只等**直接子进程**退出，与守护进程是否持有 fd 无关。
+    顺带每个子命令的原文都落在盘上（``%TEMP%/dcc-ab-cmd-logs``），
+    "命令到底说了什么"不再只存在于内存里的一个字符串。
+    """
+    logdir = Path(tempfile.gettempdir()) / "dcc-ab-cmd-logs"
+    logdir.mkdir(parents=True, exist_ok=True)
+    safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in tag)[:40]
+    outp = logdir / f"{safe}.out"
+    errp = logdir / f"{safe}.err"
+    try:
+        with outp.open("wb") as fo, errp.open("wb") as fe:
+            proc = subprocess.run(cmd, stdout=fo, stderr=fe, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        return None, "", f"超时（{timeout:g}s，文件重定向收尾）→ {outp}"
+    except Exception as exc:  # noqa: BLE001 - 子进程异常一律如实回报，不抛给路由
+        return None, "", f"{type(exc).__name__}: {str(exc)[:80]}"
+    text = outp.read_text(encoding="utf-8", errors="replace")
+    if proc.returncode != 0:
+        err = errp.read_text(encoding="utf-8", errors="replace").strip()[:120]
+        return proc.returncode, text, f"rc={proc.returncode}{'；' + err if err else ''}"
+    return 0, text, "ok"
+
+
 def _resolve_play_addr_via_page(url: str) -> tuple[list[str], str]:
     """用 agent-browser 在页面上下文里取 play_addr。返回 (候选直链, 说明)。
 
@@ -197,6 +245,7 @@ def _resolve_play_addr_via_page(url: str) -> tuple[list[str], str]:
     env = _browser_env()  # 剔除无效代理，避免 ERR_NO_SUPPORTED_PROXIES
     session_args = ["--session", _VIRAL_SESSION]
     payload: dict = {}
+    notes: list[str] = []
     try:
         cmds = [
             [node, abjs, *session_args, "open", url],
@@ -205,15 +254,17 @@ def _resolve_play_addr_via_page(url: str) -> tuple[list[str], str]:
             [node, abjs, *session_args, "wait", "4000"],
             [node, abjs, *session_args, "eval", _AB_EVAL_READ],
         ]
-        for c in cmds:
-            r = subprocess.run(c, capture_output=True, text=True, timeout=120, env=env)
+        for i, c in enumerate(cmds):
+            tag = f"{_VIRAL_SESSION}_{i}_{c[4]}"
+            _rc, text, why = _run_captured(c, timeout=120, env=env, tag=tag)
+            notes.append(f"{c[4]}:{why}")
             if c[4] == "eval" and c[5] == _AB_EVAL_READ:
                 # ⚠️ agent-browser 把 eval 的返回值再包一层 JSON 字符串输出，
                 #    即 stdout == json.dumps(json.dumps(payload))（**双层编码**）。
                 #    旧实现用 `.strip('"')` 去壳 —— 那只会剥掉最外层引号，
                 #    内层的 `\"` 转义仍在 ⇒ json.loads 必抛 ⇒ 静默走 except 分支。
                 #    （这也解释了为什么旧代码"取 video.src"看起来像实现过、实际从没成过。）
-                raw = (r.stdout or "").strip()
+                raw = (text or "").strip()
                 try:
                     payload = json.loads(raw)
                     if isinstance(payload, str):      # 解出内层字符串，再解一次
@@ -221,21 +272,19 @@ def _resolve_play_addr_via_page(url: str) -> tuple[list[str], str]:
                 except Exception:
                     payload = {"parse_error": raw[:120]}
     except Exception as e:
-        return [], f"浏览器解析失败: {str(e)[:120]}"
+        return [], f"浏览器解析失败: {str(e)[:120]}（{'／'.join(notes)}）"
     finally:
-        try:
-            subprocess.run([node, abjs, *session_args, "close"],
-                           capture_output=True, timeout=30, env=env)
-        except Exception:
-            pass
+        _run_captured([node, abjs, *session_args, "close"],
+                      timeout=30, env=env, tag=f"{_VIRAL_SESSION}_close")
 
     if payload.get("error"):
         return [], f"页面内取数失败: {payload['error']}"
     if payload.get("parse_error"):
-        return [], f"页面内返回不可解析: {payload['parse_error']}"
+        return [], f"页面内返回不可解析: {payload['parse_error']}（{'／'.join(notes)}）"
     urls = [u for u in (payload.get("urls") or []) if isinstance(u, str)]
     if not urls:
-        return [], f"页面内未取到 play_addr（keys={sorted(payload)[:6]}）"
+        return [], (f"页面内未取到 play_addr（keys={sorted(payload)[:6]}）"
+                    f"（{'／'.join(notes)}）")
     return urls, f"ok（{len(urls)} 条候选／desc={payload.get('desc') or ''}）"
 
 

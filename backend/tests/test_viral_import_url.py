@@ -19,7 +19,9 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -98,19 +100,33 @@ def test_gate_rejects_too_short_clip(tmp_path):
 
 # ------------------------------------------------- 2. 页面取值路线的行为
 class _FakeRun:
-    """把 `subprocess.run` 换成可编程的假实现，只覆盖**进程边界**。"""
+    """把 `subprocess.run` 换成可编程的假实现，只覆盖**进程边界**。
+
+    ⚠️ 必须尊重真实的 ``stdout=``/``stderr=`` 入参：生产代码已改为**文件重定向**
+    （不再用 ``capture_output=True``，原因见 ``_run_captured`` 的文档）。
+    假实现若不往传入的文件句柄里写，读回的就是空串 —— 测试会红，
+    但红的原因是"假实现没跟上契约"，不是产品行为。
+    """
 
     def __init__(self, outputs: dict[str, str]):
         self.outputs = outputs
         self.calls: list[list[str]] = []
+        self.kwargs: list[dict] = []
 
     def __call__(self, cmd, *a, **kw):
         self.calls.append(list(cmd))
+        self.kwargs.append(dict(kw))
         joined = " ".join(str(x) for x in cmd)
-        for key, out in self.outputs.items():
+        out = ""
+        for key, val in self.outputs.items():
             if key in joined:
-                return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                out = val
+                break
+        for name, payload in (("stdout", out), ("stderr", "")):
+            fh = kw.get(name)
+            if hasattr(fh, "write"):
+                fh.write(payload.encode("utf-8"))
+        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
 
     @property
     def eval_cmds(self):
@@ -153,6 +169,120 @@ def test_page_route_without_browser_reports_missing(monkeypatch):
     urls, note = viral_api._resolve_play_addr_via_page("https://www.douyin.com/video/123")
     assert urls == []
     assert "未找到" in note
+
+
+# --------------------------- 2b. ★ 子进程收集方式：timeout 到底挡不挡得住（2026-10-04 新增）
+#
+# 背景：2026-10-03 的 E2E 停在 POST 之后**不再前进**，而这条路径上每一步都写了
+# `timeout=120`。根因是 agent-browser 的**守护进程继承了 stdout 写端**，而 CPython 的
+# `subprocess.run` 在超时后会**再调一次 `communicate()` 去收尸** ——
+# **那一次调用没有超时保护**，管道被占着就永久阻塞。`timeout=` 形同虚设。
+# 修法：把 stdout/stderr 重定向到**文件**，父进程就只等直接子进程。
+
+_HELPER_SRC = """
+import subprocess, sys
+# 起一个"孙子进程"并让它继承本进程的 stdout/stderr —— 精确模拟
+# agent-browser 守护进程的形态（它 detached，但继承了客户端的 stdout）。
+subprocess.Popen([sys.executable, "-c", "import time; time.sleep(%(hold)s)"])
+print("direct-child-done", flush=True)
+"""
+
+
+def _run_helper(tmp_path: Path, hold: float) -> Path:
+    p = tmp_path / "helper.py"
+    p.write_text(_HELPER_SRC % {"hold": hold}, encoding="utf-8")
+    return p
+
+
+def test_piped_capture_timeout_does_not_bound_wall_clock(tmp_path):
+    """★ 先证明**缺陷真实存在**：管道 + timeout 挡不住"孙子进程占着写端"。
+
+    这是一个**合成复现**（孙子进程会在 ``hold`` 秒后自己退出，所以这里是"跑满 hold"
+    而不是"永久"）。真实的守护进程不退出 ⇒ 真实后果是**永久挂死**，
+    物证在 `p5/evidence/_poc_dl/dl_poc/logs/prove_timeout_hang.json`。
+
+    没有这一条，下面那条"改成文件重定向后有界"就没有对照 ——
+    无法区分"我的修法起作用了"与"这个场景本来就不会挂"。
+    """
+    import time
+
+    helper = _run_helper(tmp_path, hold=3)
+    t0 = time.time()
+    with pytest.raises(subprocess.TimeoutExpired):
+        subprocess.run([sys.executable, str(helper)],
+                       capture_output=True, text=True, timeout=0.5)
+    wall = time.time() - t0
+    assert wall > 1.5, (
+        f"预期 timeout=0.5s 挡不住（实测 {wall:.2f}s）；"
+        "若这里变绿说明复现失效，需要重新确认 `_run_captured` 的必要性")
+
+
+def test_run_captured_is_bounded_when_grandchild_holds_pipe(tmp_path):
+    """★ 修法有界：**同一场景**下 `_run_captured` 只等直接子进程，立刻返回。"""
+    import time
+
+    helper = _run_helper(tmp_path, hold=3)
+    t0 = time.time()
+    rc, text, why = viral_api._run_captured(
+        [sys.executable, str(helper)], timeout=10, env=dict(os.environ), tag="t_bounded")
+    wall = time.time() - t0
+
+    assert wall < 1.5, f"被孙子进程拖住了：{wall:.2f}s"
+    assert rc == 0, why
+    assert "direct-child-done" in text, f"没读回子进程输出：{text!r}"
+    assert why == "ok"
+
+
+def test_run_captured_reports_timeout_instead_of_hanging(monkeypatch):
+    """超时必须是**有界的返回值**，不是异常、更不是挂死。"""
+    def boom(cmd, *a, **kw):
+        raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+
+    monkeypatch.setattr(viral_api.subprocess, "run", boom)
+    rc, text, why = viral_api._run_captured(
+        ["node", "x"], timeout=7, env={}, tag="t_timeout")
+    assert rc is None and text == ""
+    assert "超时" in why and "7" in why
+
+
+def test_browser_commands_never_capture_through_pipes():
+    """★ 源码级守卫：agent-browser 那条路上不许再出现管道式收集。
+
+    行为级证明在上面两条；这一条是**防回归的锚**——防止日后有人图省事
+    把 `_run_captured` 换回 `capture_output=True`（那会重新引入同一个永久挂死，
+    而它在合成复现里只是"慢"，很容易被当成抖动放过去）。
+
+    ⚠️ 必须用 **AST 判代码**，不能拿源码文本做子串匹配：
+    第一版就是这么写的，结果被 `_run_captured` **自己的 docstring**
+    （里面为了说明来由写着 ``capture_output=True``）判红 ——
+    **注释里的字同样是断言的对象**，一不小心就会测到自己的说明文字。
+    """
+    import ast
+    import inspect
+    import textwrap
+
+    def calls_to_run(fn) -> list[ast.Call]:
+        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+        out = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                    and node.func.attr == "run" \
+                    and isinstance(node.func.value, ast.Name) \
+                    and node.func.value.id == "subprocess":
+                out.append(node)
+        return out
+
+    body_calls = calls_to_run(viral_api._resolve_play_addr_via_page)
+    assert body_calls == [], (
+        "页面取值路线必须经 `_run_captured`，不得直接调 subprocess.run"
+        f"（发现 {len(body_calls)} 处）")
+
+    helper_calls = calls_to_run(viral_api._run_captured)
+    assert len(helper_calls) == 1, "`_run_captured` 应当只有一处 subprocess.run"
+    kw_names = {k.arg for k in helper_calls[0].keywords}
+    assert "capture_output" not in kw_names, (
+        "`_run_captured` 不许用管道式收集（守护进程占住写端 ⇒ timeout 失效 ⇒ 永久挂死）")
+    assert {"stdout", "stderr"} <= kw_names, "必须把 stdout/stderr 重定向到文件"
 
 
 # ------------------------------------------------- 3. 接线级：走真实路由
