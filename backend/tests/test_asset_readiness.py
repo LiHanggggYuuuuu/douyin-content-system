@@ -405,6 +405,21 @@ def test_identity_state_filter(db_session):
     assert [it["id"] for it in only_candidate["items"]] == [cand.id]
     assert ai.IDENTITY_UNASSIGNED == "UNASSIGNED"
 
+    # ⚠️ 光"筛得对"不够 —— **载荷里也要看得见**这个字段。
+    #    第一版只有筛选接了它、`_decorate` 没给：结果界面拿到 None，
+    #    身份徽章一律显示"身份未指派"，而筛选出来的却全是已确认的
+    #    （用户看到的是"筛出来的是已确认，卡片上写着未指派"这种自相矛盾）。
+    #    UI 真实点击探针实测踩到，这里补上判据。
+    assert [it["identity_state"] for it in only_confirmed["items"]] == ["CONFIRMED"]
+    assert [it["identity_state"] for it in only_candidate["items"]] == ["CANDIDATE"]
+
+    every = retrieval.search_assets(db_session)
+    assert every["items"], "这个用例至少该有几条素材"
+    for it in every["items"]:
+        assert it["identity_state"] in retrieval.IDENTITY_VALUES
+        # 与就绪明细里的同一真值一致（同一个真值有两个出口 ⇒ 必须同源）
+        assert it["identity_state"] == it["readiness"]["detail"]["identity_state"]
+
 
 def test_unknown_filters_are_rejected_not_silently_empty(db_session):
     """未知取值要**报错**，不能静默返回空 —— 否则"我筛错了"与"确实没有"长得一样。"""

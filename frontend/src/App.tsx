@@ -1,5 +1,6 @@
 import { useState } from "react";
 import AssetLibrary from "./pages/AssetLibrary";
+import ContentBriefs from "./pages/ContentBriefs";
 import DataCenter from "./pages/DataCenter";
 import DiscoveryPool from "./pages/DiscoveryPool";
 import EditingCenter from "./pages/EditingCenter";
@@ -13,6 +14,7 @@ import ViralCenter from "./pages/ViralCenter";
 
 type Page =
   | "library"
+  | "briefs"
   | "workspace"
   | "viral"
   | "editing"
@@ -26,6 +28,7 @@ type Page =
 //: 页面名（出错提示里显示，便于一眼定位是哪张页面崩的）
 const PAGE_NAME: Record<Page, string> = {
   library: "素材库",
+  briefs: "内容任务书",
   workspace: "打标工作台",
   viral: "爆款解析",
   editing: "智能成片",
@@ -55,6 +58,12 @@ export default function App() {
           onClick={() => setPage("library")}
         >
           📚 素材库
+        </button>
+        <button
+          className={`nav-item ${page === "briefs" ? "active" : ""}`}
+          onClick={() => setPage("briefs")}
+        >
+          📝 内容任务书
         </button>
         <button
           className={`nav-item ${page === "workspace" ? "active" : ""}`}
@@ -119,6 +128,8 @@ export default function App() {
         <ErrorBoundary key={page} name={PAGE_NAME[page]}>
           {page === "library" ? (
             <AssetLibrary onOpenWorkspace={openWorkspace} />
+          ) : page === "briefs" ? (
+            <ContentBriefs />
           ) : page === "workspace" ? (
             <TagWorkspace
               assetId={activeAssetId!}

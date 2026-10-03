@@ -61,9 +61,26 @@ export function getAsset(id: number): Promise<{ ok: boolean; data: Asset }> {
   return http(`/api/assets/${id}`);
 }
 
-export function uploadAsset(file: File): Promise<{ ok: boolean; data: UploadResult }> {
+/** 入库时一并登记的身份与来源事实（实施手册 §9 P5.2 第 1 条）。
+ *
+ *  ⚠️ `rights_scope` **留空即 NULL（用途未确认）**，界面**不预选** `self_shot` ——
+ *  替业主声明权利不是实现者能做的事。同一条理由，`variant_ids` 只是**候选**，
+ *  不是"确认"（确认走 assetIndexApi.confirmIdentity）。
+ */
+export interface UploadMeta {
+  rights_scope?: string;
+  shot_at?: string;
+  license_note?: string;
+  variant_ids?: string[];
+}
+
+export function uploadAsset(file: File, meta: UploadMeta = {}): Promise<{ ok: boolean; data: UploadResult }> {
   const fd = new FormData();
   fd.append("file", file);
+  if (meta.rights_scope) fd.append("rights_scope", meta.rights_scope);
+  if (meta.shot_at) fd.append("shot_at", meta.shot_at);
+  if (meta.license_note) fd.append("license_note", meta.license_note);
+  for (const v of meta.variant_ids || []) fd.append("variant_ids", v);
   return http("/api/assets/upload", { method: "POST", body: fd });
 }
 

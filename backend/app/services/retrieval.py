@@ -33,6 +33,12 @@ def _decorate(asset: Asset, readiness: asset_index.AssetReadiness) -> dict:
     data = asset.to_dict(with_paths=True)
     data["readiness"] = readiness.as_dict()
     data["production_ready"] = readiness.ready
+    # ⚠️ `identity_state` 是**派生值**（来自 asset_products 的绑定），`to_dict` 里没有。
+    #    检索**早就能按它筛**（`identity_state=` 这个参数），但载荷里一直没给 ⇒
+    #    界面只能永远显示"身份未指派"。UI 真实点击探针实测踩到：
+    #    素材明明已确认身份，卡片上还是"身份未指派"。
+    #    能筛的字段就该看得见 —— 从已经算好的 readiness.detail 里取，不重复查库。
+    data["identity_state"] = readiness.detail.get("identity_state")
     return data
 
 
