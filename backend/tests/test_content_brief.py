@@ -37,6 +37,7 @@ T18（未到货）交叉项：
 """
 from __future__ import annotations
 
+import json
 import uuid
 
 import pytest
@@ -734,3 +735,294 @@ def test_brief_row_round_trips_through_to_dict(db_session):
                 "producer", "approved_at", "approved_by"):
         assert key in data, f"契约 §3 的列 {key} 不该在序列化里丢失"
     assert data["producer"] == cb.PRODUCER_DETERMINISTIC
+
+
+# ------------------------------------------- J. 开头候选编辑（T20「可独立修改」）
+# 决策与论证见 `docs/implementation-reports/design-changes/DC-02-opening-edit.md`；
+# 契约侧新增行见《02-数据与接口契约》v1.1 §11。
+#
+# ⚠️ 这一组用例盯的是**一条不变量**：`_sha256(body) == body_hash`，
+#    且**旧版本正文永不原地改动**。DC-02 方案 C（原地改 body）正是被它否掉的。
+#    下面 `..._vacuity_control` 那条是**故障注入**：它先证明"原地改正文"真能被发现，
+#    再证明真实现没这么干 —— 否则"旧版仍可解析"就只是一句没有牙的话。
+
+
+def test_edit_opening_creates_new_version_and_keeps_old_parseable(db_session):
+    """T20：三个候选**可独立修改** ⇒ 改一个产出 v+1，旧版本**仍可解析**。"""
+    _, variant = _seed(db_session, facts=_FULL_FACTS)
+    brief, _ = _brief(db_session, variant)
+    old_id, old_hash = brief.id, brief.body_hash
+    old_text = brief.body["openings"][1]["text"]
+
+    out = cb.edit_opening(db_session, brief=brief, key="open-2",
+                          text="先说结论：这条链子值得细看，证据在后面。",
+                          updated_by="店主")
+    db_session.commit()
+    assert out["reused"] is False
+    assert out["previous_version"] == 1
+    assert out["brief"].version == 2
+    # 同业务键：改开头**不换键**（与"改事实"同型 ⇒ +1）
+    assert out["brief"].brief_key == brief.brief_key
+
+    # 旧行：置 SUPERSEDED，但正文/指纹/仍可解析
+    old = cb.get_brief(db_session, old_id)
+    assert old.status == cb.BRIEF_SUPERSEDED
+    assert old.body_hash == old_hash, "旧版指纹不得被改动"
+    assert old.body["openings"][1]["text"] == old_text, "旧版正文不得被原地改"
+    assert cb.brief_key is not None and old.to_dict()["body"]["openings"], \
+        "旧版仍必须能解析出正文（前端仍要能打开）"
+
+
+def test_edit_opening_only_touches_the_target(db_session):
+    """"独立修改"的另一半：改 open-2 **不该**动到 open-1 / open-3，也不该动主张。"""
+    _, variant = _seed(db_session, facts=_FULL_FACTS)
+    brief, _ = _brief(db_session, variant)
+    before = {o["id"]: o["text"] for o in brief.body["openings"]}
+    claim_before = brief.body["main_claim"]["text"]
+
+    out = cb.edit_opening(db_session, brief=brief, key="open-2",
+                          text="别急着买贵的 —— 先把这条的细节看清楚。",
+                          updated_by="店主")
+    db_session.commit()
+    after = {o["id"]: o["text"] for o in out["brief"].body["openings"]}
+    assert after["open-2"] != before["open-2"]
+    assert after["open-1"] == before["open-1"]
+    assert after["open-3"] == before["open-3"]
+    # B-01：不得为了变体而虚构不同商品优点 ⇒ 主张与引用**一字不动**
+    for op in out["brief"].body["openings"]:
+        assert op["claim_ref"] == "main_claim"
+        assert op["claim_text"] == claim_before
+
+
+def test_edit_opening_records_provenance(db_session):
+    """溯源写在新版正文里（DC-02 §5.2）：谁的、从哪版、原文是什么。只记事实。"""
+    _, variant = _seed(db_session, facts=_FULL_FACTS)
+    brief, _ = _brief(db_session, variant)
+    old_text = brief.body["openings"][0]["text"]
+    # 纯生成的任务书里**不该**有这个键（不污染既有产物）
+    assert cb.OPENING_EDITS_KEY not in brief.body
+
+    out = cb.edit_opening(db_session, brief=brief, key="open-1",
+                          text="为什么有人戴起来像换了个人？先看这条的细节。",
+                          updated_by="店主")
+    db_session.commit()
+    edits = out["brief"].body[cb.OPENING_EDITS_KEY]
+    assert len(edits) == 1
+    assert edits[0]["opening_key"] == "open-1"
+    assert edits[0]["edited_by"] == "店主"
+    assert edits[0]["source_version"] == 1
+    assert edits[0]["previous_text"] == old_text
+    assert edits[0]["new_text"] == out["brief"].body["openings"][0]["text"]
+
+
+def test_edit_opening_is_idempotent_on_same_text(db_session):
+    """改成一模一样的文案 ⇒ 不产生新版本（否则手滑两下凭空多两个版本）。"""
+    _, variant = _seed(db_session, facts=_FULL_FACTS)
+    brief, _ = _brief(db_session, variant)
+    same_text = brief.body["openings"][0]["text"]
+    out = cb.edit_opening(db_session, brief=brief, key="open-1", text=same_text,
+                          updated_by="店主")
+    db_session.commit()
+    assert out["reused"] is True
+    assert out["brief"].id == brief.id
+    assert out["brief"].version == 1
+    assert cb.OPENING_EDITS_KEY not in (out["brief"].body or {})
+
+
+def test_edit_opening_rejects_unknown_key(db_session):
+    _, variant = _seed(db_session, facts=_FULL_FACTS)
+    brief, _ = _brief(db_session, variant)
+    with pytest.raises(cb.ContentBriefError) as ei:
+        cb.edit_opening(db_session, brief=brief, key="open-9", text="x",
+                        updated_by="店主")
+    assert ei.value.code == "OPENING_NOT_FOUND"
+
+
+def test_edit_opening_rejects_blank_text(db_session):
+    """把候选删成空不是"编辑" —— T20 要的是三个候选可修改，不是可删除。"""
+    _, variant = _seed(db_session, facts=_FULL_FACTS)
+    brief, _ = _brief(db_session, variant)
+    with pytest.raises(cb.ContentBriefError) as ei:
+        cb.edit_opening(db_session, brief=brief, key="open-1", text="   ",
+                        updated_by="店主")
+    assert ei.value.code == "OPENING_TEXT_REQUIRED"
+
+
+def test_edit_opening_requires_actor(db_session):
+    _, variant = _seed(db_session, facts=_FULL_FACTS)
+    brief, _ = _brief(db_session, variant)
+    with pytest.raises(cb.ContentBriefError) as ei:
+        cb.edit_opening(db_session, brief=brief, key="open-1", text="改一下",
+                        updated_by="  ")
+    assert ei.value.code == "OPENING_ACTOR_REQUIRED"
+
+
+def test_edit_opening_rejects_version_conflict(db_session):
+    _, variant = _seed(db_session, facts=_FULL_FACTS)
+    brief, _ = _brief(db_session, variant)
+    with pytest.raises(cb.ContentBriefError) as ei:
+        cb.edit_opening(db_session, brief=brief, key="open-1", text="改一下",
+                        updated_by="店主", expected_version=99)
+    assert ei.value.code == "BRIEF_VERSION_CONFLICT"
+
+
+def test_edit_opening_rejects_superseded(db_session):
+    """从一份"已取代的旧版"上编辑会从历史里岔出新版本 ⇒ 必须先回到最新版。"""
+    _, variant = _seed(db_session, facts=_FULL_FACTS)
+    brief, _ = _brief(db_session, variant)
+    cb.edit_opening(db_session, brief=brief, key="open-1", text="第一次改",
+                    updated_by="店主")
+    db_session.commit()
+    old = cb.get_brief(db_session, brief.id)
+    assert old.status == cb.BRIEF_SUPERSEDED
+    with pytest.raises(cb.ContentBriefError) as ei:
+        cb.edit_opening(db_session, brief=old, key="open-2", text="从旧版改",
+                        updated_by="店主")
+    assert ei.value.code == "BRIEF_SUPERSEDED"
+
+
+def test_edit_opening_gate_blocks_unsupported_claims_and_its_control(db_session):
+    """禁词闸在新写入口上同样生效；**反向对照**证明拦的是"闸"，不是文案本身非法。
+
+    理由与 T18 同源：**店主手写也不能凭空造商品事实**。新开一个不设闸的写口，
+    等于把批次 4 的守卫旁路掉。
+    """
+    # ① 事实里**没有** material ⇒ "纯银"必须被拒
+    _, v1 = _seed(db_session, name="无材质事实", key="A",
+                  facts={"length": _FULL_FACTS["length"]})
+    b1, _ = _brief(db_session, v1)
+    with pytest.raises(cb.ContentBriefError) as ei:
+        cb.edit_opening(db_session, brief=b1, key="open-1",
+                        text="这条是纯银的，戴久也不黑。", updated_by="店主")
+    assert ei.value.code == "OPENING_CLAIM_UNSUPPORTED"
+
+    # ② 同一句话，事实里**有** material ⇒ 必须通过（对照：证明是"闸"在拦）
+    _, v2 = _seed(db_session, name="有材质事实", key="B",
+                  facts=_FULL_FACTS)
+    b2, _ = _brief(db_session, v2)
+    ok = cb.edit_opening(db_session, brief=b2, key="open-1",
+                         text="这条是纯银的，戴久也不黑。", updated_by="店主")
+    db_session.commit()
+    assert ok["brief"].version == 2
+
+
+def test_edit_opening_new_version_is_not_born_approved(db_session):
+    """批准过的任务书被改开头 ⇒ 新版本**不能**继承 APPROVED（文案已与被批准的不同）。"""
+    _, variant = _seed(db_session, facts=_FULL_FACTS)
+    brief, _ = _brief(db_session, variant)
+    cb.approve_brief(db_session, brief=brief, approved_by="店主")
+    db_session.commit()
+    assert brief.status == cb.BRIEF_APPROVED
+
+    out = cb.edit_opening(db_session, brief=brief, key="open-3",
+                          text="先给结论，证据在后面，看完再决定。", updated_by="店主")
+    db_session.commit()
+    new = out["brief"]
+    assert new.version == 2
+    assert new.status != cb.BRIEF_APPROVED, "新版本不能顶着'已批准'的牌子"
+    assert new.approved_at is None and new.approved_by is None
+    # 旧版本的批准历史**保留**（"它确实被批准过"这件事不该消失）
+    old = cb.get_brief(db_session, brief.id)
+    assert old.approved_by == "店主" and old.approved_at is not None
+
+
+def test_regenerating_original_inputs_never_reuses_a_superseded_row(db_session):
+    """DC-02 §5.4 的修复：复用查询必须**排除 SUPERSEDED**。
+
+    没有这个修复，把输入改回原样就能命中原版（已取代）的 body_hash，
+    返回一份 SUPERSEDED 的任务书并撒谎说 `reused=true` —— 界面会把它当成"当前可用"。
+    """
+    _, variant = _seed(db_session, facts=_FULL_FACTS)
+    brief, _ = _brief(db_session, variant, objective="通勤")
+    assert brief.version == 1
+
+    cb.edit_opening(db_session, brief=brief, key="open-1",
+                    text="换个问法：为什么会有人一戴就像换了个人？", updated_by="店主")
+    db_session.commit()
+    assert cb.get_brief(db_session, brief.id).status == cb.BRIEF_SUPERSEDED
+
+    # 用**完全相同的原始输入**再生成一次
+    again = cb.generate_brief(db_session, variants=[variant.id], objective="通勤")
+    db_session.commit()
+    assert again["reused"] is False, "不得复用一个已被取代的版本"
+    assert again["brief"].status != cb.BRIEF_SUPERSEDED
+    assert again["brief"].version > 1
+
+
+def test_edit_opening_vacuity_control_in_place_edit_is_detectable(db_session):
+    """**故障注入**：先证明"原地改正文"真能被发现，再证明真实现没这么干。
+
+    如果连"改了 body 却没重算 body_hash"这种状态都发现不了，
+    那本组用例里所有"旧版仍可解析 / 指纹不变"的断言都是**空断言**。
+    """
+    _, variant = _seed(db_session, facts=_FULL_FACTS)
+    brief, _ = _brief(db_session, variant)
+    old_hash = brief.body_hash
+    original = json.loads(json.dumps(brief.body, ensure_ascii=False))
+
+    # —— 注入：模拟"原地改正文、不重算指纹"的错误实现 ——
+    mutated = json.loads(json.dumps(original, ensure_ascii=False))
+    mutated["openings"][0]["text"] = "（被原地改过的文案）"
+    brief.body = mutated
+    db_session.flush()
+    assert cb._sha256(brief.body) != brief.body_hash, (
+        "`_sha256(body) == body_hash` 这条不变量抓不住原地改正文 —— 本组用例全是空断言")
+
+    # 复原到干净状态，继续跑正例
+    brief.body = original
+    db_session.flush()
+    assert cb._sha256(brief.body) == brief.body_hash
+
+    # —— 正例：真实现不得原地改旧版正文 ——
+    out = cb.edit_opening(db_session, brief=brief, key="open-2",
+                          text="先给结论：这条值得细看，证据在后面。", updated_by="店主")
+    db_session.commit()
+    old = cb.get_brief(db_session, brief.id)
+    assert old.body_hash == old_hash
+    assert cb._sha256(old.body) == old.body_hash, "旧版正文与指纹必须仍然自洽"
+    assert old.body["openings"][0]["text"] == original["openings"][0]["text"]
+    assert out["brief"].version == 2
+
+
+# ------------------------------------------------------------ K. HTTP（编辑）
+def test_edit_opening_over_http(client, db_session):
+    _, variant = _seed(db_session, facts=_FULL_FACTS)
+    brief_id = client.post("/api/v1/briefs",
+                           json={"variants": [variant.id]}).json()["data"]["brief"]["id"]
+
+    resp = client.patch(f"/api/v1/briefs/{brief_id}/openings/open-2", json={
+        "text": "先说结论：这条链子值得细看，证据在后面。",
+        "updated_by": "店主", "expected_version": 1})
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert data["reused"] is False and data["previous_version"] == 1
+    assert data["brief"]["version"] == 2
+    assert data["opening"]["id"] == "open-2"
+    assert data["opening"]["text"].startswith("先说结论")
+    # claim_ref 不由本端点改动（B-01）
+    assert data["opening"]["claim_ref"] == "main_claim"
+    assert data["edit"]["opening_key"] == "open-2"
+    assert data["claim_audit"] == []
+
+    # 旧版仍可 GET（"旧版本仍可解析"）
+    old = client.get(f"/api/v1/briefs/{brief_id}")
+    assert old.status_code == 200
+    assert old.json()["data"]["brief"]["status"] == "SUPERSEDED"
+    assert old.json()["data"]["brief"]["body"]["openings"]
+
+
+def test_edit_opening_over_http_error_codes(client, db_session):
+    _, variant = _seed(db_session, facts=_FULL_FACTS)
+    brief_id = client.post("/api/v1/briefs",
+                           json={"variants": [variant.id]}).json()["data"]["brief"]["id"]
+
+    assert client.patch(f"/api/v1/briefs/{brief_id}/openings/open-9",
+                        json={"text": "x", "updated_by": "店主"}
+                        ).status_code == 404
+    assert client.patch(f"/api/v1/briefs/{brief_id}/openings/open-1",
+                        json={"text": "x", "updated_by": "店主",
+                              "expected_version": 99}).status_code == 409
+    assert client.patch(f"/api/v1/briefs/{brief_id}/openings/open-1",
+                        json={"text": "x"}).status_code == 422, "缺 updated_by 应被 pydantic 挡下"
+    assert client.patch("/api/v1/briefs/not-here/openings/open-1",
+                        json={"text": "x", "updated_by": "店主"}).status_code == 404

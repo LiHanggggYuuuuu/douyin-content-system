@@ -153,6 +153,11 @@ export interface BriefBody {
   fact_gaps?: FactGap[];
   unknowns?: string[];
   alternatives?: string[];
+  /** 开头候选的编辑溯源（**只在真的有编辑时存在**；纯生成的任务书没有这个键）。 */
+  opening_edits?: {
+    opening_key: string; edited_by: string; source_version: number;
+    previous_text: string; new_text: string;
+  }[];
   review?: {
     facts_passed?: boolean; pending_facts?: string[];
     shootable?: boolean; approved?: boolean;
@@ -246,6 +251,36 @@ export function approveBrief(
 ): Promise<{ ok: boolean; data: ContentBrief }> {
   return http(`/api/v1/briefs/${encodeURIComponent(briefId)}/approve`,
     jsonBody("POST", payload));
+}
+
+/** 改**某一个**开头候选的文案（T20「三个开头候选，可独立修改」）。
+ *
+ *  ⚠️ 契约 §11 **v1.1 新增行**（决策见 `docs/implementation-reports/design-changes/DC-02-opening-edit.md`）。
+ *  语义：**产出任务书新版本**（同业务键 `version+1`），旧版本置 `SUPERSEDED` 但**仍可解析**；
+ *  **不原地改正文** —— 否则 `body_hash` 参与的输入幂等会被破坏。
+ *
+ *  - `key` 就是 `body.openings[].id`（`open-1` / `open-2` / `open-3`）；
+ *  - `expected_version` 传当前 `version`，冲突后端回 409（`BRIEF_VERSION_CONFLICT`）；
+ *  - 后端还会过**禁词闸**：文案里出现事实支撑不了的断言 ⇒ `OPENING_CLAIM_UNSUPPORTED`；
+ *  - `claim_ref` / `claim_text` 不由本接口改动（B-01：不得为变体虚构不同商品优点）。
+ */
+export function editOpening(
+  briefId: string, key: string,
+  payload: { text: string; updated_by: string; expected_version?: number | null },
+): Promise<{
+  ok: boolean;
+  data: {
+    brief: ContentBrief; reused: boolean; previous_version: number | null;
+    opening: BriefOpening | null;
+    edit: {
+      opening_key: string; edited_by: string; source_version: number;
+      previous_text: string; new_text: string;
+    } | null;
+    claim_audit: string[];
+  };
+}> {
+  return http(`/api/v1/briefs/${encodeURIComponent(briefId)}/openings/${encodeURIComponent(key)}`,
+    jsonBody("PATCH", payload));
 }
 
 // ------------------------------------------------------------------ 展示辅助

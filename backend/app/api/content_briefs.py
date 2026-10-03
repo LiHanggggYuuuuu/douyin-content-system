@@ -23,7 +23,8 @@
 - **未确认事实拒绝** → ``approve`` 里由 ``unknown_facts`` / ``fact_gaps`` 判定。
 
 ⚠️ §11 同时写着「未列表的普通详情/列表 GET 可按同规范补充，**不得新增隐式业务动作**」——
-本模块的写动作是**两个清单内**（``POST /briefs`` / ``POST /briefs/{id}/approve``）
+本模块的写动作是**三个清单内**（``POST /briefs`` / ``POST /briefs/{id}/approve`` /
+``PATCH /briefs/{id}/openings/{key}``〔契约 **v1.1** 新增行，见 DC-02〕）
 加**一个清单外**（``PATCH /briefs/{id}/shots/{seq}``，见下），外加只读 GET。
 
 ⚠️ 第三个写动作（镜头进度）**契约 §11 没有列**，为什么仍然落地：
@@ -64,10 +65,14 @@ _ERROR_STATUS = {
     "BRIEF_NOT_FOUND": 404,
     "BRIEF_VERSION_CONFLICT": 409,
     "BRIEF_SUPERSEDED": 409,
+    # 开头候选编辑（T20「可独立修改」；契约 v1.1 新增行）
+    "OPENING_NOT_FOUND": 404,
     # 镜头进度（P5.1 第 4 条）
     "SHOT_SEQ_NOT_FOUND": 404,
     "SHOT_STATE_VERSION_CONFLICT": 409,
-    # 其余（BRIEF_HAS_NO_SHOT_LIST / UNKNOWN_SHOOT_STATE / SHOOT_ACTOR_REQUIRED）
+    # 其余（BRIEF_HAS_NO_SHOT_LIST / BRIEF_HAS_NO_OPENINGS / UNKNOWN_SHOOT_STATE /
+    # SHOOT_ACTOR_REQUIRED / OPENING_TEXT_REQUIRED / OPENING_ACTOR_REQUIRED /
+    # OPENING_CLAIM_UNSUPPORTED）
     # 走默认 400：那是"请求本身不对"，不是"资源不存在"。
 }
 
@@ -197,6 +202,66 @@ def set_brief_shot_progress(brief_id: str, seq: int, payload: ShotProgressPatch,
     return {"ok": True, "data": {
         "progress": row.to_dict(),
         "shot": merged.get(int(seq)),
+    }}
+
+
+class OpeningPatch(BaseModel):
+    """开头候选文案的入参（T20「三个开头候选，可独立修改」；契约 v1.1 §11 新增行）。
+
+    ⚠️ **只改 "怎么讲"，不改 "讲什么"**：``claim_ref`` / ``claim_text`` 不在入参里，
+    由服务层保持不动（B-01：不得为了变体而虚构不同商品优点）。
+    """
+
+    #: 新的候选文案。非空；会过禁词闸（事实支撑不了的断言被拒）。
+    text: str
+    #: 谁改的。必填 —— 无记名改文案后无法追问"当时是谁改的"
+    updated_by: str
+    #: 乐观锁：拿 ``GET /briefs/{id}`` 返回的 ``version`` 来对
+    expected_version: int | None = None
+
+
+@router.patch("/briefs/{brief_id}/openings/{key}")
+def edit_brief_opening(brief_id: str, key: str, payload: OpeningPatch,
+                       db: Session = Depends(get_db)):
+    """改某一个开头候选的文案（**产出任务书新版本**，旧版本仍可解析）。
+
+    语义（与契约 v1.1 新增行、DC-02 §5.1 逐条对应）：
+
+    - ``key`` ∈ ``body.openings[].id``（``open-1`` / ``open-2`` / ``open-3``）；
+    - 新的版本 ``version = 同业务键最大版本 + 1``，旧行置 ``SUPERSEDED``，
+      其 ``body`` / ``body_hash`` / 批准历史**一律不动**（旧版照常 ``GET`` 得到）；
+    - 新版本**不带**批准标记（文案与"被批准的那份"已经不同）；
+    - 新文案过禁词闸；与当前文案**逐字相同** ⇒ 不产生新版本（``reused=true``）。
+
+    ⚠️ 这是**清单内**的写动作（契约 v1.1 已列）。为什么不能原地改 ``body``：
+    ``body_hash`` 参与"同输入 ⇒ 复用同一份"的幂等，原地改会造成
+    "同 ``(brief_key, body_hash)`` 下正文与哈希不一致"。论证见 DC-02 §3 方案 C。
+    """
+    brief = content_brief.get_brief(db, brief_id)
+    if brief is None:
+        raise HTTPException(404, detail={"code": "BRIEF_NOT_FOUND",
+                                         "message": f"任务书不存在：{brief_id}"})
+    try:
+        out = content_brief.edit_opening(
+            db, brief=brief, key=key, text=payload.text,
+            updated_by=payload.updated_by,
+            expected_version=payload.expected_version)
+    except content_brief.ContentBriefError as exc:
+        db.rollback()
+        raise _fail(exc)
+    db.commit()
+    row = out["brief"]
+    db.refresh(row)
+    edit = next((e for e in (row.body or {}).get(
+        content_brief.OPENING_EDITS_KEY) or [] if e.get("opening_key") == key), None)
+    return {"ok": True, "data": {
+        "brief": row.to_dict(),
+        "reused": out["reused"],
+        "previous_version": out["previous_version"],
+        "opening": next((o for o in (row.body or {}).get("openings") or []
+                         if o.get("id") == key), None),
+        "edit": edit,
+        "claim_audit": content_brief.audit_body(row.body or {}),
     }}
 
 

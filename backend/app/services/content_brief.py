@@ -795,7 +795,11 @@ def generate_brief(db, *, variants: Sequence[Any], objective: str | None = None,
 
     same = (db.query(ContentBrief)
             .filter(ContentBrief.brief_key == key,
-                    ContentBrief.body_hash == body_hash).first())
+                    ContentBrief.body_hash == body_hash,
+                    # ⚠️ **必须排除已被取代的行**（DC-02 §5.4）。有了"改开头出新版"之后，
+                    #    把输入改回原样会命中原版（已 ``SUPERSEDED``）的 body_hash ⇒
+                    #    返回一份"已被取代"的任务书并撒谎说 ``reused=true``。
+                    ContentBrief.status != BRIEF_SUPERSEDED).first())
     if same is not None:
         return {"brief": same, "reused": True, "previous_version": None}
 
@@ -874,6 +878,178 @@ def approve_brief(db, *, brief: ContentBrief, approved_by: str,
     brief.updated_at = _utcnow()
     db.flush()
     return brief
+
+
+# ------------------------------------------- 开头候选编辑（T20「可独立修改」）
+# 决策与论证见 `docs/implementation-reports/design-changes/DC-02-opening-edit.md`，
+# 契约侧新增行见《02-数据与接口契约》v1.1 §11。
+#
+# 一句话语义：**只改某一个候选的文案，产出任务书新版本；正文永不原地改。**
+# 这样既不破坏 `body_hash` 参与的幂等（DC-02 方案 C 被否的理由），
+# 也不把正文拆到外挂表里（方案 D 被否的理由）。
+
+#: 新版本正文里记录编辑溯源的键（**只在真的有编辑时存在**）。
+OPENING_EDITS_KEY = "opening_edits"
+
+
+def opening_ids(body: dict[str, Any] | None) -> list[str]:
+    """这份任务书里三个开头候选的 ``id``（保持正文顺序）。空 ⇒ 没有候选。"""
+    return [str(o.get("id")) for o in (body or {}).get("openings") or []
+            if o.get("id")]
+
+
+def _facts_of_body(body: dict[str, Any] | None) -> dict[str, Any]:
+    """从**正文**反推"这份任务书具备哪些事实字段"。
+
+    ⚠️ 与 ``audit_body`` 取的是同一处（``fact_sources[].fields``），
+    这样"生成时过的闸"与"编辑时过的闸"是**同一个事实集合**，不会一个新一个旧。
+    """
+    facts: dict[str, Any] = {}
+    for src in (body or {}).get("fact_sources") or []:
+        for field in src.get("fields") or []:
+            facts[field] = True
+    return facts
+
+
+def _base_status_from_brief(brief: ContentBrief) -> str:
+    """把"编辑产生的新版本"该有的状态重新算出来（**不用旧行的 status**）。
+
+    ⚠️ 关键点：**旧行是 ``APPROVED`` 不能直接继承**。新版本的文案与"被批准的那份"
+    已经不同（B-01 要的是"已批准版本"可追），继续标 ``APPROVED`` 就等于
+    "没批准过的东西顶着已批准的牌子"。所以按与 ``_brief_status`` **同一规则**重算：
+    有未到货 ⇒ ``PREP``；有事实缺口 ⇒ ``DRAFT``；否则 ``READY``。
+    """
+    body = brief.body or {}
+    if any(p.get("arrival_state") != ARRIVAL_READY
+           for p in body.get("products") or []):
+        return BRIEF_PREP
+    if brief.fact_gaps:
+        return BRIEF_DRAFT
+    return BRIEF_READY
+
+
+def edit_opening(db, *, brief: ContentBrief, key: str, text: str,
+                 updated_by: str, expected_version: int | None = None
+                 ) -> dict[str, Any]:
+    """改**某一个**开头候选的文案（T20「三个开头候选，可独立修改」）。
+
+    返回 ``{"brief": <新版本行>, "reused": bool, "previous_version": int|None}``
+    —— 与 ``generate_brief`` 同形，好让调用方用同一套逻辑处理版本。
+
+    校验（**缺一条就拒，不静默**）：
+
+    - 任务书存在、且不是 ``SUPERSEDED``（``BRIEF_SUPERSEDED``）——
+      从一份"已被取代的旧版"上编辑会从历史里岔出一条新版本，必须先在最新版上改；
+    - ``key`` 落在本版 ``body.openings[].id`` 里（``OPENING_NOT_FOUND``）；
+    - ``text`` 去空白后非空（``OPENING_TEXT_REQUIRED``）——
+      把候选删成空不是"编辑"，是把 T20 的"三个候选"变成两个；
+    - ``updated_by`` 非空（``OPENING_ACTOR_REQUIRED``）—— 同镜头进度：无记名改不了事后追责；
+    - ``expected_version`` 是乐观锁，与当前版本不符 ⇒ ``BRIEF_VERSION_CONFLICT``；
+    - **禁词闸**：新文案过 ``audit_claims``，出现事实支撑不了的断言 ⇒
+      ``OPENING_CLAIM_UNSUPPORTED``。理由与 T18 同源：**店主手写也不能凭空造商品事实**
+      —— 新开一个不设闸的写入口，等于把批次 4 的守卫旁路掉。
+
+    幂等：新文案与当前版本该候选**逐字相同** ⇒ 不产生新版本（``reused=True``）。
+    """
+    if brief is None:
+        raise ContentBriefError("BRIEF_NOT_FOUND", "任务书不存在", "先 POST /briefs 生成")
+    if brief.status == BRIEF_SUPERSEDED:
+        raise ContentBriefError(
+            "BRIEF_SUPERSEDED", "这份任务书已被新版本取代，不能在它上面编辑开头",
+            "请在当前版本上编辑（GET /briefs/{id} 拿最新版本）")
+    if expected_version is not None and int(expected_version) != int(brief.version):
+        raise ContentBriefError(
+            "BRIEF_VERSION_CONFLICT",
+            f"期望版本 {expected_version}，当前版本 {brief.version}",
+            "重新 GET /briefs/{id} 取最新版本再提交；不要在旧版本上改")
+
+    body = brief.body or {}
+    ids = opening_ids(body)
+    if not ids:
+        raise ContentBriefError(
+            "BRIEF_HAS_NO_OPENINGS", "这份任务书没有开头候选，无法编辑",
+            "先 POST /briefs 生成正文（body.openings 非空）")
+    if key not in ids:
+        raise ContentBriefError(
+            "OPENING_NOT_FOUND", f"开头候选 {key!r} 不在本任务书里（有效：{ids}）",
+            "候选 id 就是 body.openings[].id（open-1 / open-2 / open-3）")
+
+    new_text = (text or "").strip()
+    if not new_text:
+        raise ContentBriefError(
+            "OPENING_TEXT_REQUIRED", "开头候选文案不能为空",
+            "T20 要的是三个候选**可修改**，不是可删除；删候选请改输入重新生成")
+    actor = (updated_by or "").strip()
+    if not actor:
+        raise ContentBriefError(
+            "OPENING_ACTOR_REQUIRED", "修改开头候选必须记录操作人",
+            "无记名改文案后无法追问'当时是谁改的'")
+    hits = audit_claims(new_text, _facts_of_body(body))
+    if hits:
+        raise ContentBriefError(
+            "OPENING_CLAIM_UNSUPPORTED",
+            f"新文案里有事实支撑不了的断言：{hits}",
+            "先补录对应事实，或把断言改成画面能证明的说法（T18：不能凭参考口播新增商品事实）")
+
+    target = next(o for o in body["openings"] if o.get("id") == key)
+    if (target.get("text") or "") == new_text:
+        return {"brief": brief, "reused": True, "previous_version": None}
+
+    # 深拷贝后**只动那一条**；`claim_ref` / `claim_text` 一律不碰（B-01：不得换主张）
+    new_body = json.loads(json.dumps(body, ensure_ascii=False, default=str))
+    for opening in new_body.get("openings") or []:
+        if opening.get("id") == key:
+            opening["text"] = new_text
+    edits = list(new_body.get(OPENING_EDITS_KEY) or [])
+    edits.append({
+        "opening_key": key,
+        "edited_by": actor,
+        "source_version": int(brief.version),
+        "previous_text": target.get("text") or "",
+        "new_text": new_text,
+    })
+    new_body[OPENING_EDITS_KEY] = edits
+    body_hash = _sha256(new_body)
+
+    same = (db.query(ContentBrief)
+            .filter(ContentBrief.brief_key == brief.brief_key,
+                    ContentBrief.body_hash == body_hash,
+                    ContentBrief.status != BRIEF_SUPERSEDED).first())
+    if same is not None:
+        return {"brief": same, "reused": True, "previous_version": None}
+
+    last = (db.query(ContentBrief)
+            .filter(ContentBrief.brief_key == brief.brief_key)
+            .order_by(ContentBrief.version.desc()).first())
+    version = (last.version + 1) if last is not None else 1
+
+    row = ContentBrief(
+        id=_new_id(),
+        product_ids=list(brief.product_ids or []),
+        variant_ids=list(brief.variant_ids or []),
+        fact_version_ids=list(brief.fact_version_ids or []),
+        template_version_id=brief.template_version_id,
+        objective=brief.objective,
+        version=version, brief_key=brief.brief_key,
+        # 状态**重算**，不继承（旧行 APPROVED 不能带到新版本上，见 _base_status_from_brief）
+        status=_base_status_from_brief(brief),
+        body=new_body, body_hash=body_hash,
+        unknown_facts=list(brief.unknown_facts or []),
+        fact_gaps=list(brief.fact_gaps or []),
+        producer=brief.producer,
+        created_by=actor,
+        created_at=_utcnow(), updated_at=_utcnow(),
+    )
+    db.add(row)
+    for old in (db.query(ContentBrief)
+                .filter(ContentBrief.brief_key == brief.brief_key).all()):
+        if old.id == row.id:
+            continue
+        # 只置状态；**不动** body / body_hash / approved_*（旧版仍可解析、批准历史留在原地）
+        old.status = BRIEF_SUPERSEDED
+        old.updated_at = _utcnow()
+    db.flush()
+    return {"brief": row, "reused": False, "previous_version": brief.version}
 
 
 # ------------------------------------------------- 镜头拍摄进度（P5.1 第 4 条）
@@ -1036,6 +1212,11 @@ def audit_body(body: dict[str, Any]) -> list[str]:
     """对**整份正文**跑禁词闸，返回 ``["词@字段", …]``（空 = 通过）。
 
     ``fact_sources`` 里任一规格含有该词需要的事实字段，就算具备。
+
+    ⚠️ **只扫"还在用的"内容**。``opening_edits[].previous_text`` 是**历史**——
+    它当初上线时已经过了这道闸，而"改过之后的历史"不是当下的风险面。
+    若把历史也扫进来，一条曾经写错、后来改对的候选会让这份任务书**永远**显示
+    "禁词闸未通过"（假红）。所以这里刻意**不**扫 ``opening_edits``。
     """
     facts: dict[str, Any] = {}
     for src in (body or {}).get("fact_sources") or []:
@@ -1070,6 +1251,7 @@ __all__ = [
     "DEFAULT_TARGET_DURATION",
     "FORBIDDEN_CLAIM_WORDS",
     "OPENING_COUNT",
+    "OPENING_EDITS_KEY",
     "OPENING_MECHANISMS",
     "PRODUCER_DETERMINISTIC",
     "REQUIRED_SPOKEN_FIELDS",
@@ -1094,6 +1276,7 @@ __all__ = [
     "brief_view",
     "build_body",
     "collect_facts",
+    "edit_opening",
     "generate_brief",
     "get_brief",
     "list_briefs",
@@ -1101,6 +1284,7 @@ __all__ = [
     "live_arrival",
     "load_template",
     "merge_shot_progress",
+    "opening_ids",
     "segment_plan",
     "set_shot_state",
     "shot_seqs",

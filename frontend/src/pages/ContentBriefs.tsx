@@ -9,18 +9,22 @@
 //   ② 每个镜头拍什么才算数（目的/构图/动作/口播/时长/光线/收音/**必须展示**）
 //   ③ 现在拍到哪一步了（已拍 / 待补拍 + 补拍原因）
 //
-// ⚠️ **本页不提供"编辑开头候选"**。契约 §11 没有这个写动作，后端也没有这条链路；
-// 新增一个"改正文"的写端点会破坏 `body_hash` 参与的幂等（同输入同 hash ⇒ 复用），
-// 属于"清单外业务动作"，需要先有论证与业主确认（见 P5 报告）。当前可行且已实现的
-// 修改路径是**改输入后重新生成**：同业务键产生 `version+1`，旧版本置 `SUPERSEDED`
-// 但**仍能打开**。界面上如实写出这一点，而不是假装能编辑。
+// ⚠️ **本页提供"编辑开头候选"**（2026-10-04 起）。T20 逐字要求「生成三个开头候选，
+// **可独立修改**」；在此之前契约 §11 没有这个写动作，本页只能写一段"去改输入再生成"的说明。
+// 现在契约已升 **v1.1** 并新增 `PATCH /briefs/{id}/openings/{key}`（决策见
+// `docs/implementation-reports/design-changes/DC-02-opening-edit.md`），本页因此给出**真入口**。
+//
+// ⚠️ 三条必须照实现的语义说清（不是我的发挥）：
+//   ① 改开头**产出新版本 v+1**（同一个业务键），旧版置「已被新版本取代」但**仍能打开**；
+//   ② **不原地改正文** —— 正文指纹 `body_hash` 参与输入幂等，原地改会破坏它；
+//   ③ 新文案要过**禁词闸**：事实支撑不了的断言会被拒（T18：店主手写也不能凭空造商品事实）。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  approveBrief, BRIEF_STATUS_LABEL, createBrief, formatDurationRange, getBrief,
-  listBriefs, setShotProgress, SHOOT_COLOR, SHOOT_LABEL,
+  approveBrief, BRIEF_STATUS_LABEL, createBrief, editOpening, formatDurationRange,
+  getBrief, listBriefs, setShotProgress, SHOOT_COLOR, SHOOT_LABEL,
 } from "../briefsApi";
-import type { BriefShot, BriefView, ContentBrief, ShootState } from "../briefsApi";
+import type { BriefOpening, BriefShot, BriefView, ContentBrief, ShootState } from "../briefsApi";
 import { listProducts, listVariants } from "../productsApi";
 import type { ProductBrief, VariantBrief } from "../productsApi";
 
@@ -129,6 +133,9 @@ export default function ContentBriefs() {
   // 界面把"操作人"做成一个必填框，而不是替我编一个名字。
   const [actor, setActor] = useState("");
   const [focusSeq, setFocusSeq] = useState<number | null>(null);
+  // 开头候选编辑：editingKey = 正在编辑哪一个（null = 都没在编辑）
+  const [editingKey, setEditingKey] = useState<string | null>(null);
+  const [editText, setEditText] = useState("");
 
   // 新建表单
   const [showCreate, setShowCreate] = useState(false);
@@ -188,6 +195,9 @@ export default function ContentBriefs() {
       setActive(r.data.brief);
       setClaimAudit(r.data.claim_audit || []);
       setFocusSeq(seq);
+      // 换了一份任务书 ⇒ 退出编辑态，免得改着 v1 的候选却存到 v2 上
+      setEditingKey(null);
+      setEditText("");
       setTimeout(() => detailRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 0);
     } catch (e) {
       setToast({ msg: `打开任务书失败: ${(e as Error).message}`, kind: "err" });
@@ -285,11 +295,55 @@ export default function ContentBriefs() {
     }
   };
 
+  /** 把某个开头候选的当前文案存成**新版本**（T20「可独立修改」）。 */
+  const onSaveOpening = async (op: BriefOpening) => {
+    if (!active) return;
+    if (!actor.trim()) {
+      setToast({ msg: "改开头要记名 —— 无记名改文案后无法追问当时是谁改的", kind: "err" });
+      return;
+    }
+    const text = editText.trim();
+    if (!text) {
+      setToast({ msg: "开头文案不能为空（T20 要的是三个候选可修改，不是可删除）", kind: "err" });
+      return;
+    }
+    setBusy(true);
+    try {
+      const r = await editOpening(active.id, op.id, {
+        text, updated_by: actor.trim(), expected_version: active.version,
+      });
+      setToast({
+        msg: r.data.reused
+          ? "文案没变 ⇒ 复用当前版本（不产生新版本）"
+          : `已保存：v${r.data.previous_version} → v${r.data.brief.version}（旧版仍可打开）`,
+        kind: "ok",
+      });
+      setEditingKey(null);
+      setEditText("");
+      await load();
+      await open(r.data.brief.id);
+    } catch (e) {
+      const err = e as Error & { code?: string; hint?: string };
+      setToast({ msg: `没保存: ${err.message}${err.hint ? `（${err.hint}）` : ""}`, kind: "err" });
+      // 版本冲突 / 已被取代 ⇒ 立刻重读，让界面回到真相（别让用户在旧版上继续改）
+      if (err.code === "BRIEF_VERSION_CONFLICT" || err.code === "BRIEF_SUPERSEDED") {
+        await open(active.id);
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const body = active?.body || null;
   const shots = active?.shot_list || [];
   const openings = body?.openings || [];
   const spoken = body?.spoken_lines || [];
   const gaps = active?.fact_gaps || body?.fact_gaps || [];
+  // 这一版里被改过的候选（溯源随正文走，界面据此标「本版改动」）
+  const editedKeys = useMemo(
+    () => new Set((body?.opening_edits || []).map((e) => e.opening_key)),
+    [body],
+  );
   const reshootList = useMemo(
     () => shots.filter((s) => s.shoot_state === "NEEDS_RESHOOT"),
     [shots],
@@ -450,40 +504,71 @@ export default function ContentBriefs() {
               </div>
             )}
 
-            <div className="section-title">三个开头候选（共用同一主张）</div>
-            {/* ⚠️ 这一段是**如实说明**，不是装饰。T20 原文要求「三个开头候选可独立修改」，
-                而契约 §11 里没有"改正文"这个写动作；擅自加一个会破坏 body_hash 参与的
-                幂等（同输入同 hash ⇒ 复用同一份）。所以这里把"改不了、以及怎么才能改"
-                直接写在人看得到的地方 —— 而不是留一句指向不存在的说明。
+            <div className="section-title">三个开头候选（共用同一主张，可独立修改）</div>
+            {/* T20 原文要求「生成三个开头候选，**可独立修改**」——现在这里是**真入口**。
+                契约 §11 已在 v1.1 补上 `PATCH /briefs/{id}/openings/{key}`（决策见 DC-02）。
 
-                ⚠️ 版本语义必须写准（第一版这里写错了，实测才发现）：
+                ⚠️ 版本语义必须写准（第一版这里写错过一次，实测才发现）：
                 业务键 = 商品 / 规格 / 目标情境 / 模板版本，**不含**事实版本。
-                所以"改事实"才会让**同一个业务键**+1；改目标情境是**另一个业务键**，
-                会得到新的一份 v1，旧的那份**不会**被标成"已被取代"。 */}
+                所以"改开头 / 改事实"都是**同一个业务键** +1（旧版被取代）；
+                改目标情境是**另一个业务键**，会得到新的一份 v1，旧的那份**不会**被取代。 */}
             <div style={{ fontSize: 12, color: "var(--text-dim)", marginTop: -4, marginBottom: 8 }}>
-              本页不提供「直接编辑候选文案」：契约没有这个写动作，直接改正文会破坏任务书的
-              输入幂等。要改就改输入再点「生成」——
-              补录/修订**事实**：同一个业务键 ⇒ 产生 v2，旧版标成「已被新版本取代」但仍能打开；
-              改**目标情境 / 商品 / 规格 / 模板**：那是另一个业务键 ⇒ 得到新的一份 v1，旧版不会被取代。
+              改其中某一个 ⇒ 产出**新版本 v+1**（同一个业务键），旧版标成「已被新版本取代」但**仍能打开**。
+              改的是"怎么说"，不是"说什么"：主张（claim_ref）不动，文案里出现**事实支撑不了的断言会被拒**。
+              另：改**目标情境 / 商品 / 规格 / 模板**属于另一个业务键 ⇒ 得到新的一份 v1，旧版不会被取代。
             </div>
             {openings.length === 0 ? (
               <div className="empty" style={{ padding: 12 }}>这份任务书没有开头候选</div>
-            ) : openings.map((op) => (
-              <div key={op.id} className="card" style={{ padding: 10, marginBottom: 8 }}>
-                <div style={{ fontSize: 12, color: "var(--text-dim)" }}>
-                  {op.id} · {op.mechanism} —— {op.how}
+            ) : openings.map((op) => {
+              const editing = editingKey === op.id;
+              const wasEdited = editedKeys.has(op.id);
+              return (
+                <div key={op.id} className="card" style={{ padding: 10, marginBottom: 8 }}>
+                  <div style={{ fontSize: 12, color: "var(--text-dim)" }}>
+                    {op.id} · {op.mechanism} —— {op.how}
+                    {wasEdited && (
+                      <span className="badge" style={{ marginLeft: 6, borderColor: "var(--accent)", color: "var(--accent)" }}>
+                        本版改动
+                      </span>
+                    )}
+                  </div>
+                  {editing ? (
+                    <>
+                      <textarea
+                        value={editText}
+                        onChange={(e) => setEditText(e.target.value)}
+                        rows={3}
+                        style={{ width: "100%", marginTop: 6, fontFamily: "inherit", fontSize: 13 }}
+                      />
+                      <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                        <button className="btn sm primary" disabled={busy}
+                          onClick={() => onSaveOpening(op)}>保存为新版本</button>
+                        <button className="btn sm" disabled={busy}
+                          onClick={() => { setEditingKey(null); setEditText(""); }}>取消</button>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div style={{ marginTop: 4 }}>「{op.text || "—"}」</div>
+                      <div style={{ marginTop: 4, fontSize: 11, color: "var(--text-dim)" }}>
+                        引用主张 {op.claim_ref || "—"}：{op.claim_text || "—"}
+                      </div>
+                      <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                        <button className="btn sm"
+                          onClick={() => { setEditingKey(op.id); setEditText(op.text || ""); }}>
+                          ✎ 修改这个候选
+                        </button>
+                        <button className="btn sm"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(op.text || "");
+                            setToast({ msg: `已复制 ${op.id} 的开头文案`, kind: "ok" });
+                          }}>复制这段</button>
+                      </div>
+                    </>
+                  )}
                 </div>
-                <div style={{ marginTop: 4 }}>「{op.text || "—"}」</div>
-                <div style={{ marginTop: 4, fontSize: 11, color: "var(--text-dim)" }}>
-                  引用主张 {op.claim_ref || "—"}：{op.claim_text || "—"}
-                </div>
-                <button className="btn sm" style={{ marginTop: 6 }}
-                  onClick={() => {
-                    navigator.clipboard?.writeText(op.text || "");
-                    setToast({ msg: `已复制 ${op.id} 的开头文案`, kind: "ok" });
-                  }}>复制这段</button>
-              </div>
-            ))}
+              );
+            })}
 
             {spoken.length > 0 && (
               <>
