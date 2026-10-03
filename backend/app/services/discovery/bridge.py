@@ -906,6 +906,49 @@ def profile_cdp_alive(
     return True
 
 
+#: 「还是不是上一轮那个实例」的判据表 —— **按能否证伪分两档**。
+#:
+#: 为什么要分档（2026-10-03 实测的假阳性）
+#: ----------------------------------------
+#: 原来这四项是**平权**的：任一项变了就判 ``new-instance``。于是 ``launch_hash``
+#: 单独变化就把一次**实际没换**的窗口判成了"实例被换掉了"。现场那组数：
+#: ``daemon_pid`` 同为 10308、``profile_digest`` 相同、``profile_cdp_alive``
+#: 同为 ``true``、``target_host`` 相同，**唯独** ``launch_hash``
+#: ``1724831907064833001 → 14778159747551229877``；紧接着的**只读探针**实测页面
+#: 就在 ``https://www.douyin.com/jingxuan``、``ready_state=complete`` ⇒ 假阳性。
+#:
+#: 根因：``launch_hash`` 是"**每次 launch 调用的指纹**"，**不是实例 ID**，两个方向
+#: 都不成立（变了≠被换；没变≠没被换）—— 详见 skill
+#: ``agent-browser-instance-liveness-audit`` §二。用单一字段下结论，正是那个 skill
+#: 开头警告的"单字段撒谎"。
+#:
+#: * ``hard`` —— 能**证伪**"还是那个实例"的实测判据。任一条成立即足以定论：
+#:   - ``profile_digest``：换成别的 profile 目录 ⇒ 登录态根本不是同一份；
+#:   - ``daemon_pid``：守护进程换了。本模块自己的文档写着**守护进程拥有它启动的
+#:     Chrome 进程树、守护进程一退出那棵树就被终止**（见 :meth:`hold`）⇒ 旧守护
+#:     进程已不在 ⇒ 它那棵树也不在了。（注意这是**充分**条件：20:29 实测过
+#:     ``daemon_pid`` 没变而树被换，所以它**不是必要条件**，但那不影响这里。）
+#:   - ``profile_cdp_alive``：上一轮的端口现在拒连 —— 最硬的一条。
+#: * ``soft`` —— 只是**变化信号**，单独出现**不足以**定论 ⇒ 结论是
+#:   ``suspect-change``（要求复用前先做只读探针），**不是** ``new-instance``。
+_CONTINUITY_CHECKS: tuple[tuple[str, str, str], ...] = (
+    ("profile_digest", "hard", "profile 换了（登录态可能没被加载）"),
+    ("daemon_pid", "hard", "守护进程换了（它拥有的那棵 Chrome 树随之终止）"),
+    ("launch_hash", "soft",
+     "launch_hash 变了（它只是每次 launch 调用的指纹，不是实例 ID）"),
+)
+
+#: 参与比较的字段**必须齐全**，否则上一轮那份指纹是**半截写入**。
+#:
+#: 为什么单列一条：半截写入**也能解析成 JSON 对象**，于是 ``prev.get(key)`` 全是
+#: ``None``，逐项比下来会**凭空**凑出三条 hard 判据、把结论推到 ``new-instance``。
+#: 那是假警报 —— 而假警报与漏报同样有害（会训练人忽略红色）。本方法的 docstring
+#: 一直把"缺字段"归在 ``unknown`` 里，这里只是让代码对上它。
+_CONTINUITY_KEYS_REQUIRED: tuple[str, ...] = (
+    "daemon_pid", "launch_hash", "profile_digest", "profile_cdp_alive",
+)
+
+
 def _unwrap(result_entry: Any) -> Any:
     """取出 eval 的真实返回值。
 
@@ -1276,6 +1319,11 @@ class AgentBrowserBridge:
         plan["instance_continuity"] = {
             "verdict": continuity["verdict"],
             "needs_relogin": continuity["needs_relogin"],
+            # 事实层一并带上：只记 ``verdict`` 会把"哪几项变了"丢掉，而
+            # ``suspect-change`` 的正确处置（先做只读探针、别重开窗口）正是
+            # 从这些项推出来的 —— 见 :data:`_CONTINUITY_CHECKS`。
+            "changed_keys": [it["key"] for it in continuity["changed_items"]],
+            "review_required": continuity["review_required"],
             "reasons": continuity["reasons"],
         }
         self.context_plan = dict(plan)
@@ -1580,9 +1628,19 @@ class AgentBrowserBridge:
         变，拿它比会让结论恒为"变了"；恒真的判据查不出缺陷，恒假的判据只会训练人
         忽略红色（这一点由 ``test_browser_instance_continuity.py`` 的负对照钉住）。
 
+        **判定分两层**（``changed_items`` 是事实，``verdict`` 是结论）——
+        这是 2026-10-03 那次假阳性换来的：把"哪几项变了"和"最终判定"混成一句，
+        一个旁证字段就能冒充结论。
+
         * ``first-seen``：没有上一轮指纹（第一次跑，或指纹文件被清掉）；
-        * ``same``：``launch_hash`` / ``profile_digest`` / ``daemon_pid`` 都一致；
-        * ``new-instance``：其中任一变了，``reasons`` 逐条列出**具体是哪一项**；
+        * ``same``：四项判据一项都没变；
+        * ``suspect-change``：**只有 soft 判据变了**（实际上就是 ``launch_hash``
+          单独变化）⇒ 有变化信号、但**没有一条能证伪的硬判据**，因此**不足以断定
+          实例被换**。此时 ``review_required=True``，正确动作是**复用前先做一次
+          只读探针**（一次 ``eval``、不导航、不发业务请求），而不是重开窗口 ——
+          重开会把人工验证过的登录态一起丢掉。
+        * ``new-instance``：**至少一条 hard 判据成立**（``profile_digest`` /
+          ``daemon_pid`` / ``profile_cdp_alive`` 由可连转拒连）；
         * ``unknown``：指纹文件在但读不出来（损坏/半截写入）。**不抛异常** ——
           "取证辅助文件坏了"不该让整轮跑不动；但必须如实标成未知，不许默认成
           "没变"（那会把一次真实的实例替换静默吞掉），也不许默认成"变了"。
@@ -1597,41 +1655,74 @@ class AgentBrowserBridge:
 
         prev: dict[str, Any] | None = None
         broken = False
+        broken_detail: str | None = None
         try:
             if path.exists():
                 loaded = json.loads(path.read_text(encoding="utf-8", errors="replace"))
                 if isinstance(loaded, dict):
-                    prev = loaded
+                    missing = [k for k in _CONTINUITY_KEYS_REQUIRED if k not in loaded]
+                    if missing:
+                        broken = True
+                        broken_detail = (
+                            "上一轮指纹**缺字段**（半截写入？）：" + "、".join(missing)
+                            + " —— 这是「不知道」，不是「变了」")
+                    else:
+                        prev = loaded
                 else:
                     broken = True
         except (OSError, ValueError):
             broken = True
 
         reasons: list[str] = []
+        # 事实层：**哪几项变了**，逐条带权重。事实与结论分开写，是为了让
+        # "一个旁证字段冒充结论"这件事在证据里**看得见**（2026-10-03 假阳性）。
+        changed_items: list[dict[str, Any]] = []
         if broken:
             verdict = "unknown"
-            reasons.append("上一轮指纹文件读不出来（缺字段/损坏）—— 不是「没变」，是「不知道」")
+            reasons.append(broken_detail or
+                           "上一轮指纹文件读不出来（损坏/半截写入）"
+                           "—— 不是「没变」，是「不知道」")
         elif prev is None:
             verdict = "first-seen"
             reasons.append("没有上一轮的实例指纹（首次记录）")
         else:
-            for key, label in (
-                ("launch_hash", "launch_hash 变了（浏览器换了一棵进程树）"),
-                ("profile_digest", "profile 换了（登录态可能没被加载）"),
-                ("daemon_pid", "守护进程换了"),
-            ):
-                if prev.get(key) != cur.get(key):
-                    reasons.append(f"{label}：{prev.get(key)} → {cur.get(key)}")
+            for key, weight, label in _CONTINUITY_CHECKS:
+                pv, cv = prev.get(key), cur.get(key)
+                if pv != cv:
+                    changed_items.append({"key": key, "weight": weight,
+                                          "label": label,
+                                          "previous": pv, "current": cv})
+            # 端口可连性不是简单的不等比较：``None`` 是"读不到"（未知），
+            # 只有"上一轮确证可连 → 这一轮确证拒连"才算硬判据。
             if (prev.get("profile_cdp_alive") is True
                     and cur.get("profile_cdp_alive") is False):
-                reasons.append("上一轮那个调试端口现在拒连（实例已不在）")
-            verdict = "same" if not reasons else "new-instance"
-            if verdict == "same":
+                changed_items.append({
+                    "key": "profile_cdp_alive", "weight": "hard",
+                    "label": "上一轮那个调试端口现在拒连（实例已不在）",
+                    "previous": True, "current": False})
+
+            hard = [it for it in changed_items if it["weight"] == "hard"]
+            soft = [it for it in changed_items if it["weight"] == "soft"]
+            for it in changed_items:
+                reasons.append(f"{it['label']}：{it['previous']} → {it['current']}")
+
+            if hard:
+                verdict = "new-instance"
+            elif soft:
+                verdict = "suspect-change"
+                reasons.append(
+                    "⚠️ 只有变化信号、没有一条能证伪的硬判据（profile / 守护进程 / "
+                    "端口可连性）—— **不足以断定实例被换**；"
+                    "复用这个窗口前先做一次只读探针，不要直接重开")
+            else:
+                verdict = "same"
                 reasons.append("与上一轮完全一致")
 
         out: dict[str, Any] = {
             "verdict": verdict,
             "reasons": reasons,
+            "changed_items": changed_items,
+            "review_required": verdict == "suspect-change",
             "previous": prev,
             "current": cur,
             "needs_relogin": bool(

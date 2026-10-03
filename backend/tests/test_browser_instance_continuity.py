@@ -17,6 +17,22 @@
 （真实目录由 ``instance_state_dir`` 覆盖到 ``tmp_path``）。
 ``profile_cdp_alive`` 用**真的**本地监听/关闭套接字来验，所以"端口连不上"
 这件事本身也是被证明过的，而不是靠打桩假装的。
+
+判据分层（2026-10-03 补）
+-------------------------
+本文件原先只钉住"**变了就要报**"，结果把一个**旁证字段**供成了结论：
+``launch_hash`` 单独变化就判 ``new-instance``，而现场实测那一次实例其实没换
+（只读探针证明页面就在业务域）。所以这一版把判据**按能否证伪分两档**，
+并新增 ``suspect-change`` 这个**如实**的中间结论：
+
+* 只有 ``hard`` 判据（``profile_digest`` / ``daemon_pid`` / 端口可连性）成立
+  才允许说"实例被换掉了"；
+* 只有 ``soft`` 判据（``launch_hash``）变化 ⇒ 说 ``suspect-change``，
+  并要求复用前先做只读探针。
+
+⚠️ 边界：这一节的**正/反向对照**是在**离线注入**的输入上做的（现场那组数原样抄进来），
+它证明的是**判据本身的判别力**，不是"下次真实运行一定会报对"。
+真实环境里的跨轮判别力另见 P3 报告 §8.19（已验 ``same`` 方向）与 §8.20。
 """
 from __future__ import annotations
 
@@ -29,6 +45,14 @@ from app.services.discovery.bridge import AgentBrowserBridge, profile_cdp_alive
 #: 2026-10-02 现场实测到的两个 launchHash（换树前 / 换树后）
 _HASH_BEFORE = 2344821939417719639
 _HASH_AFTER = 17708193349526584638
+
+#: 2026-10-03 现场实测到的两个 launchHash —— ⚠️ 这一次**实例其实没换**：
+#: 同一守护进程（10308）、同 profile、端口都连得上，只有它变了。
+#: 与上面那一对**分开命名**，是为了让"真换了树"与"只是 hash 变了"在用例里不可能混淆。
+_HASH_1003_FROM = 1724831907064833001
+_HASH_1003_TO = 14778159747551229877
+#: 2026-10-03 那次的守护进程 pid（两轮相同 —— 现场就是"pid 没变、树却在"）
+_DAEMON_1003 = 10308
 
 
 # --------------------------------------------------------------------- 工具
@@ -55,6 +79,18 @@ def _seed_state(tmp_path, payload: dict) -> None:
     path = _state_path(tmp_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+def _pin_previous(b, tmp_path, runtime) -> None:
+    """把"上一轮"的指纹**种死**在状态文件里。
+
+    为什么需要这个帮手：``check_instance_continuity(persist=True)`` **每调用一次就覆盖
+    一次**状态文件 ⇒ 连着调用三次其实是**三轮**，不是"一轮内读了三次"。不把"上一轮"
+    种死，第二次比较就会退化成"自己跟自己"（结论恒为 ``same``）—— 那种用例是**空断言**，
+    而且它会**静默绿**。本文件里 2026-10-03 那两条对照就是这么被咬到第一次的。
+    """
+    b._session_runtime = lambda: dict(runtime)
+    _seed_state(tmp_path, b.instance_fingerprint())
 
 
 def _bridge(tmp_path, monkeypatch, runtime, *, session_present=False, cdp_alive=None):
@@ -170,16 +206,30 @@ def test_negative_control_only_timestamp_differs_is_still_same(tmp_path, monkeyp
 
 
 def test_new_instance_requires_relogin_when_profile_has_no_session(tmp_path, monkeypatch):
-    """2026-10-02 现场那一幕：换了进程树、且新 profile 里没有登录态。"""
+    """2026-10-02 现场那一幕：实例真被换掉、且新 profile 里没有登录态。
+
+    ⚠️ 这条用例**原来是靠 ``launch_hash`` 单独变化触发的**，名字与 docstring 却写着
+    "换了进程树 / 现场那一幕" —— 那是把故障写进了规格（本项目已犯两次）。
+    现场（20:29）真正拿到手的是**硬判据**：profile 被换成空临时配置、旧调试端口拒连，
+    而 ``daemon_pid`` **没变**。现在按现场输入重写。
+    """
     b = _bridge(tmp_path, monkeypatch, _runtime(), session_present=False, cdp_alive=True)
     b.check_instance_continuity()                       # 第一轮：旧实例
 
-    b._session_runtime = lambda: dict(_runtime(launch_hash=_HASH_AFTER))
+    # 20:29 实测形态：守护进程 pid 没变（8436），进程树却被换了
+    b._session_runtime = lambda: dict(_runtime(launch_hash=_HASH_AFTER,
+                                               daemon_pid=8436))
+    b.profile = str(tmp_path / "another-empty-profile")   # 空临时配置
+    monkeypatch.setattr(bridge_mod, "profile_cdp_alive", lambda profile, **kw: False)
+
     res = b.check_instance_continuity()
 
     assert res["verdict"] == "new-instance"
     assert res["needs_relogin"] is True
-    assert any("launch_hash" in r for r in res["reasons"]), res["reasons"]
+    assert res["review_required"] is False
+    assert {it["key"] for it in res["changed_items"]} >= {"profile_digest",
+                                                          "profile_cdp_alive"}
+    assert res["previous"]["daemon_pid"] == res["current"]["daemon_pid"]
     assert res["previous"]["launch_hash"] == _HASH_BEFORE
     assert res["current"]["launch_hash"] == _HASH_AFTER
 
@@ -188,14 +238,17 @@ def test_new_instance_but_profile_still_logged_in_needs_no_relogin(tmp_path, mon
     """换了一批进程树、但登录态仍在固定 profile 里 ⇒ **不必重扫**。
 
     换树与"要重新登录"是两件事，不能混：这条就是在把它们分开。
+    ⚠️ 触发它的是一个**硬判据**（守护进程换了 ⇒ 它拥有的那棵 Chrome 树随之终止），
+    不再借用 ``launch_hash``。
     """
     b = _bridge(tmp_path, monkeypatch, _runtime(), session_present=True, cdp_alive=True)
     b.check_instance_continuity()
 
-    b._session_runtime = lambda: dict(_runtime(launch_hash=_HASH_AFTER))
+    b._session_runtime = lambda: dict(_runtime(daemon_pid=9999))
     res = b.check_instance_continuity()
     assert res["verdict"] == "new-instance"
     assert res["needs_relogin"] is False
+    assert [it["key"] for it in res["changed_items"]] == ["daemon_pid"]
 
 
 def test_profile_switch_is_detected(tmp_path, monkeypatch):
@@ -256,3 +309,135 @@ def test_state_file_that_is_not_an_object_is_unknown(tmp_path, monkeypatch):
     _seed_state(tmp_path, [1, 2, 3])             # 合法 JSON，但不是对象
     res = b.check_instance_continuity()
     assert res["verdict"] == "unknown"
+
+
+def test_half_written_state_file_is_unknown_not_new_instance(tmp_path, monkeypatch):
+    """⚠️ **半截写入**的指纹也能解析成对象 ⇒ 必须判 ``unknown``，不许判 ``new-instance``。
+
+    少字段时 ``prev.get(key)`` 全是 ``None``，逐项比下来会**凭空**凑出三条硬判据、
+    把结论推到 ``new-instance`` —— 那是拿一个坏文件当"实例被换掉了"的证据。
+    docstring 一直把"缺字段"归在 ``unknown``，这条钉住代码与 docstring 一致。
+    """
+    b = _bridge(tmp_path, monkeypatch, _runtime(), cdp_alive=True)
+    _seed_state(tmp_path, {"daemon_pid": _DAEMON_1003})   # 只写了第一行就断了
+
+    res = b.check_instance_continuity()
+
+    assert res["verdict"] == "unknown", res["reasons"]
+    assert res["verdict"] != "new-instance"
+    assert res["changed_items"] == []          # 不能凭空造出"变化项"
+    assert res["needs_relogin"] is False
+    assert "缺字段" in res["reasons"][0]
+    # 坏文件必须被本轮正确指纹覆盖，否则下一轮还是 unknown
+    assert json.loads(_state_path(tmp_path).read_text(encoding="utf-8"))["launch_hash"]
+
+
+# --------------------------------------------- 判据分层：哪些"变了"才算数
+# 这一节全部来自 2026-10-03 实测到的**假阳性**：`launch_hash` 单独变化
+# （daemon_pid / profile_digest / profile_cdp_alive / target_host 全一样）
+# 被判成了"实例被换掉"，而只读探针证明页面就在业务域。
+# 根因：`launch_hash` 是"每次 launch 调用的指纹"，**不是实例 ID**，两个方向都不成立。
+
+
+def test_only_launch_hash_changed_is_not_new_instance(tmp_path, monkeypatch):
+    """⚠️ **反向对照**：只差 ``launch_hash`` ⇒ 不得判 ``new-instance``。
+
+    这条同时钉住三件事，缺一条都算没修好：
+
+    1. 结论退到 ``suspect-change``（有信号、但不足以定论）；
+    2. **事实不许被吞掉** —— ``changed_items`` 里必须带着"哪一项变了"；
+    3. 不许顺手说"要重新登录"（没证实换实例，说了就是又一次过度归因）。
+    """
+    b = _bridge(tmp_path, monkeypatch,
+                _runtime(launch_hash=_HASH_1003_FROM, daemon_pid=_DAEMON_1003),
+                cdp_alive=True)
+    b.check_instance_continuity()
+
+    b._session_runtime = lambda: dict(
+        _runtime(launch_hash=_HASH_1003_TO, daemon_pid=_DAEMON_1003))
+    res = b.check_instance_continuity()
+
+    # 前提：确实**只有** launch_hash 一项不同 —— 否则这条就是空断言
+    assert res["previous"]["daemon_pid"] == res["current"]["daemon_pid"] == _DAEMON_1003
+    assert res["previous"]["profile_digest"] == res["current"]["profile_digest"]
+    assert res["previous"]["profile_cdp_alive"] is True
+    assert res["current"]["profile_cdp_alive"] is True
+
+    assert res["verdict"] == "suspect-change", res["reasons"]
+    assert res["review_required"] is True
+    assert res["needs_relogin"] is False
+    assert [it["key"] for it in res["changed_items"]] == ["launch_hash"]
+    assert res["changed_items"][0]["weight"] == "soft"
+    assert any("launch_hash" in r for r in res["reasons"]), res["reasons"]
+
+
+def test_suspect_escalates_to_new_instance_once_a_hard_item_joins(tmp_path, monkeypatch):
+    """**正向对照**：只要再加一条**硬判据**（端口由可连转拒连）⇒ 立刻升级成 new-instance。
+
+    没有这条，"把 launch_hash 降级"就可能被读成"守卫被削平了"。它证明分级不是放水，
+    而是**把定论的门槛钉在可证伪的判据上**。
+    """
+    b = _bridge(tmp_path, monkeypatch, _runtime(), cdp_alive=True)
+
+    # ① 只有 soft 判据变化 ⇒ 不足以定论
+    _pin_previous(b, tmp_path, _runtime(launch_hash=_HASH_1003_FROM))
+    b._session_runtime = lambda: dict(_runtime(launch_hash=_HASH_1003_TO))
+    assert b.check_instance_continuity()["verdict"] == "suspect-change"
+
+    # ② 同样只差 launch_hash，但**额外**让端口由可连转拒连（一条硬判据）⇒ 必须升级
+    _pin_previous(b, tmp_path, _runtime(launch_hash=_HASH_1003_FROM))
+    monkeypatch.setattr(bridge_mod, "profile_cdp_alive", lambda profile, **kw: False)
+    b._session_runtime = lambda: dict(_runtime(launch_hash=_HASH_1003_TO))
+    res = b.check_instance_continuity()
+
+    assert res["verdict"] == "new-instance"
+    assert res["review_required"] is False
+    assert {it["key"] for it in res["changed_items"]} == {"launch_hash",
+                                                          "profile_cdp_alive"}
+    assert [it["weight"] for it in res["changed_items"]] == ["soft", "hard"]
+
+
+def test_injection_flat_weighting_reproduces_the_false_positive(tmp_path, monkeypatch):
+    """**故障注入**：把判据表改回**平权**（launch_hash 也算 hard）⇒ 假阳性必须复现。
+
+    这是"改好了"的证明方式：光说新判词更对没有用，要能让**旧判法在同一组输入上真的红**。
+
+    它还有一个副作用：反向锁住 ``_CONTINUITY_CHECKS`` 的权重**确实被生产代码读到**。
+    若哪天代码改成硬编码、不再读这张表，本用例的对照 B 就不再复现 ⇒ **这条会自己红**，
+    不会静默失效。
+    """
+    b = _bridge(tmp_path, monkeypatch, _runtime(), cdp_alive=True)
+    keys = ("launch_hash", "profile_digest", "daemon_pid", "profile_cdp_alive")
+
+    # 对照 A：当前（分层后）⇒ 不足以定论
+    _pin_previous(b, tmp_path, _runtime(launch_hash=_HASH_1003_FROM))
+    b._session_runtime = lambda: dict(_runtime(launch_hash=_HASH_1003_TO))
+    control_a = b.check_instance_continuity()
+    assert control_a["verdict"] == "suspect-change", control_a["reasons"]
+
+    # 对照 B：**同一组输入**，只把判据表注入回旧语义（平权）⇒ 必须复现假阳性
+    _pin_previous(b, tmp_path, _runtime(launch_hash=_HASH_1003_FROM))
+    monkeypatch.setattr(bridge_mod, "_CONTINUITY_CHECKS", (
+        ("launch_hash", "hard", "launch_hash 变了（浏览器换了一棵进程树）"),
+        ("profile_digest", "hard", "profile 换了（登录态可能没被加载）"),
+        ("daemon_pid", "hard", "守护进程换了"),
+    ))
+    b._session_runtime = lambda: dict(_runtime(launch_hash=_HASH_1003_TO))
+    control_b = b.check_instance_continuity()
+
+    assert control_b["verdict"] == "new-instance", control_b["reasons"]
+    assert control_b["changed_items"][0]["weight"] == "hard"
+    # 两组对照的**输入**必须逐字段相同（`at` 每次都变，故排除）——
+    # 否则"结论不同"就可能来自输入不同，而不是来自被注入的判据表。
+    for side in ("previous", "current"):
+        assert {k: control_a[side][k] for k in keys} == \
+               {k: control_b[side][k] for k in keys}, side
+
+
+def test_first_seen_carries_no_fabricated_facts(tmp_path, monkeypatch):
+    """没有可比对象时，``changed_items`` 必须为空 —— 不许凭空造出"变化项"。"""
+    b = _bridge(tmp_path, monkeypatch, _runtime(), cdp_alive=True)
+    res = b.check_instance_continuity()
+    assert res["verdict"] == "first-seen"
+    assert res["changed_items"] == []
+    assert res["review_required"] is False
