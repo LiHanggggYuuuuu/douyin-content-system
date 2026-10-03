@@ -772,6 +772,76 @@ class ContentBrief(Base):
         }
 
 
+class ContentBriefShotState(Base):
+    """任务书里**某一个镜头条目**的拍摄进度（实施手册 §9 P5.1 第 4 条 / P5.2 第 4 条）。
+
+    ⚠️ **与 ``asset_shots`` 是两件事，不能合并**：
+
+    - ``asset_shots`` = **已上传素材**切出来的镜头（画面已经存在，有 start/end_ms）。
+    - 本表 = 任务书 ``shot_list`` 里**计划要拍**的条目（画面还不存在），
+      记录店主对它"拍到哪一步了"。
+
+    P5.1 第 4 条原文：「拆分必拍与可替换镜头；**店主可勾选到货、已拍、待补拍**。」
+    P5.2 第 4 条原文：「UI 提供**补拍原因**和**一键回到对应任务书条目**。」
+
+    三件事的落点分别是：
+
+    - **到货** → **不在本表**。到货是**商品/规格**的属性（主 PRD 六状态之一），
+      已有 ``POST /variants/{id}/arrival``（``product_catalog.confirm_arrival``）
+      这条既有链路。本表只**读取**它做展示，**不复制**，避免两处真相。
+    - **已拍 / 待补拍** → 本表 ``shoot_state``（``SHOT`` / ``NEEDS_RESHOOT``；
+      ``NOT_STARTED`` 表示"还没拍"）。
+    - **补拍原因** → 本表 ``reshoot_reason``（P5.2 第 4 条）。
+
+    ⚠️ **为什么不写进 ``content_briefs.body``**：``body`` 是**不可变正文**，
+    它的指纹 ``body_hash`` 参与幂等判定（同输入 ⇒ 同 hash ⇒ 复用）。
+    进度是可变的、追加的**运维状态**；塞进 body 会让"重新勾选一次"
+    变成"生成了一份新任务书"。所以进度**外挂在本表**，body 保持不动。
+
+    ``version`` 用于乐观并发（与 ``asset_shots.version``、``content_briefs.version``
+    同法）：两个窗口同时改同一条进度时，后到的那个拿旧版本提交会被拒，不是静默覆盖。
+    """
+
+    __tablename__ = "content_brief_shot_states"
+    __table_args__ = (
+        UniqueConstraint("brief_id", "seq", name="uq_brief_shot_states_brief_seq"),
+        CheckConstraint("seq > 0", name="ck_brief_shot_states_seq_positive"),
+        CheckConstraint("version > 0", name="ck_brief_shot_states_version_positive"),
+        # 状态枚举落在 **DB 级**：服务层换了、迁移漏了，非法值也进不来
+        CheckConstraint(
+            "shoot_state IN ('NOT_STARTED','SHOT','NEEDS_RESHOOT')",
+            name="ck_brief_shot_states_state_known"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    #: ⚠️ 这里**建外键**（与 ``content_briefs`` 上那几个 id 类字段不同）：
+    #: 进度是任务书的**从属**状态，任务书没了它就没有意义；
+    #: 而 ``content_briefs`` 上的 id 是"输入快照"，不该级联删。
+    brief_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("content_briefs.id", ondelete="CASCADE"), index=True)
+    #: 对应 ``body["shot_list"][i]["seq"]``（从 1 起）
+    seq: Mapped[int] = mapped_column(Integer)
+    shoot_state: Mapped[str] = mapped_column(String(16), default="NOT_STARTED")
+    #: P5.2 第 4 条：补拍原因。**可空** —— 规格只说"UI 提供"，没说必填
+    reshoot_reason: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    #: 谁勾的（无记名勾选 = 事后无法追问"当时是谁说拍好了"）
+    updated_by: Mapped[str] = mapped_column(String(64))
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow,
+                                                 onupdate=_utcnow)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "brief_id": self.brief_id, "seq": self.seq,
+            "shoot_state": self.shoot_state,
+            "reshoot_reason": self.reshoot_reason,
+            "updated_by": self.updated_by, "version": self.version,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
 class ResearchTask(Base):
     """研究任务。固定本次输入的快照 id 与偏好版本。"""
 

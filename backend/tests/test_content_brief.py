@@ -22,8 +22,8 @@ P5.1 四条：
 3. 每镜头写清拍摄目的/构图/动作/口播/时长范围/收音/光线/必须展示部位
    → 同 T20 第 1 条
 4. 拆分必拍与可替换镜头 → ``test_shots_split_required_and_replaceable``；
-   ⚠️ 这一条的"**店主可勾选到货/已拍/待补拍**"本批只落了 ``shoot_state`` 初值，
-   没有写端点（契约 §11 未列），见报告批次 4「没做的与边界」。
+   「店主可勾选到货/已拍/待补拍」由**批次 5** 补上写端点，见
+   ``tests/test_brief_shot_states.py``（本文件只覆盖初值 ``shoot_state``）。
 
 T18（未到货）交叉项：
 | 原文 | 本文件 |
@@ -51,7 +51,8 @@ from app.services import product_catalog as catalog
 
 from p22_fixtures import _ensure_schema, db_session  # noqa: F401  pytest 夹具需在本模块命名空间
 
-_P5_TABLES = ("content_briefs", "product_fact_versions", "product_variants",
+_P5_TABLES = ("content_brief_shot_states",  # 子表在前（外键指向 content_briefs）
+              "content_briefs", "product_fact_versions", "product_variants",
               "content_products",
               # 模板表也要清：`_make_template` 里 family 有
               # (category, mechanism, presentation) 唯一约束，

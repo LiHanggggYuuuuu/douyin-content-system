@@ -47,6 +47,7 @@ from typing import Any, Iterable, Sequence
 
 from ..models import (
     ContentBrief,
+    ContentBriefShotState,
     ContentProduct,
     ProductFactVersion,
     ProductVariant,
@@ -76,6 +77,25 @@ PRODUCER_DETERMINISTIC = "deterministic"
 
 #: 单份任务书的开头候选个数（B-01「默认最多 3 个」；T20「生成三个开头候选」）
 OPENING_COUNT = 3
+
+# ------------------------------------------------------- 镜头拍摄进度（P5.1 第 4 条）
+# 实施手册 §9 P5.1 第 4 条：「拆分必拍与可替换镜头；**店主可勾选到货、已拍、待补拍**。」
+# 实施手册 §9 P5.2 第 4 条：「UI 提供**补拍原因**和**一键回到对应任务书条目**。」
+#
+# ⚠️ 三件事分别落在三个地方，**不合并**：
+#   - 到货   → 商品/规格的 ``arrival_state``（既有链路 ``POST /variants/{id}/arrival``），
+#             本模块只**读**它做展示（``merge_shot_progress`` 里的派生字段）。
+#   - 已拍/待补拍 → 本模块的 ``content_brief_shot_states.shoot_state``。
+#   - 补拍原因   → 同表的 ``reshoot_reason``。
+#
+# ⚠️ 进度**外挂在表上、不写进 body**：``content_briefs.body`` 是不可变正文，
+#    它的 ``body_hash`` 参与幂等判定；把进度塞进 body，"重新勾选一次"
+#    就会变成"生成了一份新任务书"。见迁移 ``p5a1s0s0e0t4`` 的说明。
+SHOOT_NOT_STARTED = "NOT_STARTED"   # 还没拍（初值，也是"取消已拍"后回到的状态）
+SHOOT_DONE = "SHOT"                 # 已拍
+SHOOT_NEEDS_RESHOOT = "NEEDS_RESHOOT"  # 待补拍
+#: 与 DB 里的 ``ck_brief_shot_states_state_known`` **必须逐字一致**（两处都要改）
+SHOOT_STATES = (SHOOT_NOT_STARTED, SHOOT_DONE, SHOOT_NEEDS_RESHOOT)
 
 # --------------------------------------------------------------- 段落角色
 # ⚠️ **措辞型判据**：角色靠段名/段内容里的关键词归类，模板段名是上游（P4 模板提炼）
@@ -651,7 +671,9 @@ def build_body(*, snapshot: Sequence[dict[str, Any]], objective: str | None,
             # T20「知道哪些镜头不可缺」：钩子/卖点/证据段必拍，其余可替换
             "required": role in (ROLE_HOOK, ROLE_CLAIM, ROLE_PROOF),
             "alternatives": list(play["alternatives"]),
-            "shoot_state": "NOT_STARTED",
+            # 初值：还没拍。真正的进度由 set_shot_state 外挂在
+            # content_brief_shot_states 上，读时用 merge_shot_progress 合上来。
+            "shoot_state": SHOOT_NOT_STARTED,
         })
 
     fact_gaps = _merge_gaps(fact_gaps)
@@ -854,6 +876,162 @@ def approve_brief(db, *, brief: ContentBrief, approved_by: str,
     return brief
 
 
+# ------------------------------------------------- 镜头拍摄进度（P5.1 第 4 条）
+
+
+def shot_seqs(body: dict[str, Any] | None) -> list[int]:
+    """任务书正文里所有镜头条目的 ``seq``（升序）。"""
+    return sorted(int(s["seq"]) for s in (body or {}).get("shot_list") or []
+                  if s.get("seq") is not None)
+
+
+def list_shot_states(db, brief_id: str) -> list[ContentBriefShotState]:
+    """读一份任务书的全部进度行（按 ``seq`` 升序）。**没有行 = 还没勾过。**"""
+    return (db.query(ContentBriefShotState)
+            .filter(ContentBriefShotState.brief_id == brief_id)
+            .order_by(ContentBriefShotState.seq.asc()).all())
+
+
+def set_shot_state(db, *, brief: ContentBrief, seq: int, shoot_state: str,
+                   updated_by: str, reshoot_reason: str | None = None,
+                   expected_version: int | None = None) -> ContentBriefShotState:
+    """记录任务书里**某一个镜头条目**的拍摄进度（P5.1 第 4 条 / P5.2 第 4 条）。
+
+    这是**唯一**一处新增的写动作，存在理由与它为什么不算"隐式业务动作"，
+    写在迁移 ``p5a1s0s0e0t4`` 的文件头（三条论证）。要点：
+
+    - 它是**规格明写**的动作（"店主可勾选…"），且**只有店主显式输入**才产生；
+    - 它**没有业务副作用**：不加作业、不动门控、不碰 ``body`` / ``body_hash``；
+    - 同类先例（"到货由店主录入"）已按同纪律落地。
+
+    校验（缺一条就拒，不静默）：
+
+    - ``seq`` 必须落在本任务书 ``body.shot_list`` 的序号集合里；
+    - ``shoot_state`` 必须在 ``SHOOT_STATES`` 里；
+    - ``updated_by`` 必填 —— 无记名勾选事后追不回"当时是谁说拍好了"；
+    - ``expected_version`` 是乐观锁：传了就必须与当前版本一致，否则
+      ``SHOT_STATE_VERSION_CONFLICT``，**不覆盖**别人的改动。
+      ``expected_version=0`` = "我认为这条还没被记过进度"。
+
+    ⚠️ ``reshoot_reason`` 属于**当前状态**：勾 ``SHOT`` 时不带原因即清空
+    （它记录的是"这次为什么待补拍"，不是一条永久的备注）。
+    """
+    if brief is None:
+        raise ContentBriefError("BRIEF_NOT_FOUND", "任务书不存在", "先 POST /briefs 生成")
+    body = brief.body or {}
+    valid = shot_seqs(body)
+    if not valid:
+        raise ContentBriefError(
+            "BRIEF_HAS_NO_SHOT_LIST", "这份任务书没有镜头清单，无法记进度",
+            "先 POST /briefs 生成正文（body.shot_list 非空）")
+    if int(seq) not in valid:
+        raise ContentBriefError(
+            "SHOT_SEQ_NOT_FOUND", f"镜头序号 {seq} 不在本任务书里（有效：{valid}）",
+            "序号就是 body.shot_list[].seq（从 1 起）")
+    if shoot_state not in SHOOT_STATES:
+        raise ContentBriefError(
+            "UNKNOWN_SHOOT_STATE", f"未知拍摄进度 {shoot_state!r}",
+            f"允许值：{list(SHOOT_STATES)}")
+    actor = (updated_by or "").strip()
+    if not actor:
+        raise ContentBriefError(
+            "SHOOT_ACTOR_REQUIRED", "勾选拍摄进度必须记录操作人",
+            "无记名改状态后无法追问'当时是谁说拍好了'")
+
+    row = (db.query(ContentBriefShotState)
+           .filter(ContentBriefShotState.brief_id == brief.id,
+                   ContentBriefShotState.seq == int(seq)).first())
+    current = int(row.version) if row is not None else 0
+    if expected_version is not None and int(expected_version) != current:
+        raise ContentBriefError(
+            "SHOT_STATE_VERSION_CONFLICT",
+            f"期望进度版本 {expected_version}，当前 {current}",
+            "重新 GET /briefs/{id} 取最新 shot_progress 再提交")
+
+    reason = (reshoot_reason or "").strip() or None
+    if row is None:
+        row = ContentBriefShotState(
+            id=_new_id(), brief_id=brief.id, seq=int(seq),
+            shoot_state=shoot_state, reshoot_reason=reason,
+            updated_by=actor, version=1,
+            created_at=_utcnow(), updated_at=_utcnow())
+        db.add(row)
+    else:
+        row.shoot_state = shoot_state
+        row.reshoot_reason = reason
+        row.updated_by = actor
+        row.version = current + 1
+        row.updated_at = _utcnow()
+    # ⚠️ 不碰 brief.body / body_hash / brief.updated_at —— 进度是外挂状态，
+    #    不改变"这份任务书的正文是什么"（见迁移 p5a1s0s0e0t4 文件头）。
+    db.flush()
+    return row
+
+
+def live_arrival(db, variant_ids: Sequence[str]) -> dict[str, str | None]:
+    """按规格 id 取**当前**到货状态（真值在 ``product_variants``）。
+
+    ⚠️ 到货**不是任务书正文的一部分**：``body["products"][].arrival_state``
+    是**生成那一刻的快照**（正文不可变），而界面要回答的是"**现在能不能拍**"。
+    所以读的时候现场取一次，快照只作为查不到时的回落。
+    """
+    ids = [v for v in dict.fromkeys(variant_ids or []) if v]
+    if not ids:
+        return {}
+    rows = db.query(ProductVariant).filter(ProductVariant.id.in_(ids)).all()
+    return {r.id: r.arrival_state for r in rows}
+
+
+def merge_shot_progress(body: dict[str, Any] | None,
+                        states: Sequence[ContentBriefShotState],
+                        arrival_by_variant: dict[str, str | None] | None = None
+                        ) -> list[dict[str, Any]]:
+    """把进度**外挂**到 ``shot_list`` 上，返回**新**列表（不改入参）。
+
+    每一镜多出：
+
+    - ``shoot_state`` / ``reshoot_reason`` / ``shoot_updated_by`` /
+      ``shoot_updated_at`` / ``shoot_version`` —— 来自进度表；
+      没有进度行的镜头回落成 ``NOT_STARTED`` / ``None`` / ``shoot_version=0``。
+    - ``arrival_state`` —— **派生读**：真值在商品/规格上（既有链路）。
+      ``arrival_by_variant`` 给了就用它（``brief_view`` 传的是**现场取**的当前值），
+      没给就用正文里那份生成时刻的快照。**不复制、不落库。**
+    """
+    by_seq = {int(s.seq): s for s in states}
+    arrival = {p.get("variant_id"): p.get("arrival_state")
+               for p in (body or {}).get("products") or []}
+    if arrival_by_variant:
+        arrival.update(arrival_by_variant)
+    out: list[dict[str, Any]] = []
+    for shot in (body or {}).get("shot_list") or []:
+        item = dict(shot)
+        row = by_seq.get(int(item.get("seq", -1)))
+        item["shoot_state"] = row.shoot_state if row is not None else SHOOT_NOT_STARTED
+        item["reshoot_reason"] = row.reshoot_reason if row is not None else None
+        item["shoot_updated_by"] = row.updated_by if row is not None else None
+        item["shoot_updated_at"] = (row.updated_at.isoformat()
+                                    if row is not None and row.updated_at else None)
+        item["shoot_version"] = int(row.version) if row is not None else 0
+        item["arrival_state"] = arrival.get(item.get("variant_id"))
+        out.append(item)
+    return out
+
+
+def brief_view(db, brief: ContentBrief) -> dict[str, Any]:
+    """GET 用的视图：``brief.to_dict()`` + ``shot_progress`` + **合并后的** ``shot_list``。
+
+    ⚠️ ``brief.body`` **原样返回**（``_sha256(body) == body_hash`` 这个不变量不能破坏）；
+    合并后的镜头清单另放顶层 ``shot_list``，二者并存、语义不同，别混用。
+    合并时 ``arrival_state`` 取**现场**的当前值（``live_arrival``），不是正文快照。
+    """
+    states = list_shot_states(db, brief.id)
+    view = brief.to_dict()
+    view["shot_progress"] = [s.to_dict() for s in states]
+    view["shot_list"] = merge_shot_progress(
+        brief.body, states, live_arrival(db, brief.variant_ids or []))
+    return view
+
+
 def audit_body(body: dict[str, Any]) -> list[str]:
     """对**整份正文**跑禁词闸，返回 ``["词@字段", …]``（空 = 通过）。
 
@@ -903,18 +1081,28 @@ __all__ = [
     "ROLE_KEYWORDS",
     "ROLE_PROOF",
     "ROLE_WEAR",
+    "SHOOT_DONE",
+    "SHOOT_NEEDS_RESHOOT",
+    "SHOOT_NOT_STARTED",
+    "SHOOT_STATES",
     "SHOT_PLAYBOOK",
     "SPOKEN_TEMPLATES",
     "approve_brief",
     "audit_body",
     "audit_claims",
     "brief_key",
+    "brief_view",
     "build_body",
     "collect_facts",
     "generate_brief",
     "get_brief",
     "list_briefs",
+    "list_shot_states",
+    "live_arrival",
     "load_template",
+    "merge_shot_progress",
     "segment_plan",
+    "set_shot_state",
+    "shot_seqs",
     "template_requirements",
 ]

@@ -64,6 +64,8 @@ NON_LEGACY_TABLES = (
     # P5 镜头层（纯新增表，无新列落在既有表上）
     "asset_shots",
     # P5 内容任务书（纯新增表，B 侧；同样无新列落在既有表上）
+    # ⚠️ 子表在父表**之前**：content_brief_shot_states 有指向 content_briefs 的外键
+    "content_brief_shot_states",
     "content_briefs",
 )
 
@@ -123,7 +125,8 @@ def build_legacy_db(db_path: Path, *, with_rows: bool = True) -> None:
         for idx in ("ix_video_outs_binding_state",
                     "ix_assets_content_hash", "ix_assets_rights_scope",
                     "ix_asset_shots_asset_id", "ix_asset_shots_status",
-                    "ix_content_briefs_brief_key", "ix_content_briefs_status"):
+                    "ix_content_briefs_brief_key", "ix_content_briefs_status",
+                    "ix_content_brief_shot_states_brief_id"):
             conn.exec_driver_sql(f'DROP INDEX IF EXISTS "{idx}"')
         for table, cols in LEGACY_MISSING_COLUMNS.items():
             for col in cols:

@@ -23,13 +23,25 @@
 - **未确认事实拒绝** → ``approve`` 里由 ``unknown_facts`` / ``fact_gaps`` 判定。
 
 ⚠️ §11 同时写着「未列表的普通详情/列表 GET 可按同规范补充，**不得新增隐式业务动作**」——
-所以本模块只有 ``POST /briefs`` 与 ``POST /briefs/{id}/approve`` 两个写动作
-（契约列出的那两行），外加只读 GET。
+本模块的写动作是**两个清单内**（``POST /briefs`` / ``POST /briefs/{id}/approve``）
+加**一个清单外**（``PATCH /briefs/{id}/shots/{seq}``，见下），外加只读 GET。
 
-⚠️ **P5.1 第 4 条的"店主可勾选到货/已拍/待补拍"本批只做了一半**：
-任务书里每镜带 ``shoot_state``（初始 ``NOT_STARTED``）与 ``required`` 标记，
-但**没有**"改进度"的写端点 —— 契约 §11 没有列它，加一个就是"隐式业务动作"。
-这一点已写进报告，不当作已完成。
+⚠️ 第三个写动作（镜头进度）**契约 §11 没有列**，为什么仍然落地：
+
+- **它是规格明写的显式动作**：实施手册 §9 **P5.1 第 4 条**「店主可勾选到货、已拍、
+  待补拍」、**P5.2 第 4 条**「UI 提供补拍原因和一键回到对应任务书条目」。
+  §11 禁的是"**隐式**业务动作"（没写进规格却偷偷改了业务状态），这里恰好相反。
+- **它没有业务副作用**：不加作业、不动门控、不发布、不绕过任何检查，
+  **不改变** ``content_briefs.body`` / ``body_hash`` —— 只是把店主的一个勾选存下来。
+  与已列出的 ``PATCH /products/{id}``（"仅内容侧字段"）同型：对既有资源的字段编辑。
+- **同类先例已在库中**：「到货由店主录入」同样是 §11 未列的动作，已按
+  ``POST /variants/{id}/arrival`` 落地。
+
+完整三条论证写在迁移 ``p5a1s0s0e0t4`` 的文件头。
+
+⚠️ **"到货"不在这个端点里**：到货是商品/规格的属性（主 PRD 六状态），走既有的
+``POST /api/v1/variants/{id}/arrival``；本模块返回的镜头里带**派生**的
+``arrival_state`` 供界面展示，**不复制真相**（见 ``merge_shot_progress``）。
 """
 from __future__ import annotations
 
@@ -52,6 +64,11 @@ _ERROR_STATUS = {
     "BRIEF_NOT_FOUND": 404,
     "BRIEF_VERSION_CONFLICT": 409,
     "BRIEF_SUPERSEDED": 409,
+    # 镜头进度（P5.1 第 4 条）
+    "SHOT_SEQ_NOT_FOUND": 404,
+    "SHOT_STATE_VERSION_CONFLICT": 409,
+    # 其余（BRIEF_HAS_NO_SHOT_LIST / UNKNOWN_SHOOT_STATE / SHOOT_ACTOR_REQUIRED）
+    # 走默认 400：那是"请求本身不对"，不是"资源不存在"。
 }
 
 
@@ -113,13 +130,73 @@ def list_content_briefs(status: str | None = None, limit: int = 50,
 
 @router.get("/briefs/{brief_id}")
 def get_content_brief(brief_id: str, db: Session = Depends(get_db)):
+    """读一份任务书。
+
+    ``data.brief`` 里除了任务书本身的字段，另有两块**给界面用**的东西：
+
+    - ``shot_progress`` —— 逐条的拍摄进度行（``seq`` / ``shoot_state`` /
+      ``reshoot_reason`` / ``version``）；**没有行 = 还没勾过**。
+    - ``shot_list`` —— **合并后**的镜头清单（正文原有的字段 + 进度 + 派生的
+      ``arrival_state``）。⚠️ ``data.brief.body.shot_list`` 是**正文原文**，
+      不带进度；``_sha256(body) == body_hash`` 这个不变量靠它保持。
+      两者语义不同，别混用。
+    """
     row = content_brief.get_brief(db, brief_id)
     if row is None:
         raise HTTPException(404, detail={"code": "BRIEF_NOT_FOUND",
                                          "message": f"任务书不存在：{brief_id}"})
     return {"ok": True, "data": {
-        "brief": row.to_dict(),
+        "brief": content_brief.brief_view(db, row),
         "claim_audit": content_brief.audit_body(row.body or {}),
+    }}
+
+
+class ShotProgressPatch(BaseModel):
+    """任务书镜头进度的入参（实施手册 §9 P5.1 第 4 条 / P5.2 第 4 条）。
+
+    ``shoot_state`` 的取值用 ``pattern`` 钉住（HTTP 层 422 早拦），
+    服务层 ``set_shot_state`` 另有一道同值校验（供非 HTTP 调用方）。
+    """
+
+    shoot_state: str = Field(pattern="^(NOT_STARTED|SHOT|NEEDS_RESHOOT)$")
+    #: 谁勾的。必填 —— 无记名勾选事后追不回"当时是谁说拍好了"
+    updated_by: str
+    #: P5.2 第 4 条：补拍原因。可空（规格只说"UI 提供"，没说必填）
+    reshoot_reason: str | None = None
+    #: 乐观锁；``0`` = "我认为这条还没被记过进度"
+    expected_version: int | None = None
+
+
+@router.patch("/briefs/{brief_id}/shots/{seq}")
+def set_brief_shot_progress(brief_id: str, seq: int, payload: ShotProgressPatch,
+                            db: Session = Depends(get_db)):
+    """记录任务书里某一镜的拍摄进度（"已拍 / 待补拍" + 补拍原因）。
+
+    ⚠️ 这是**清单外**的写动作，理由见模块 docstring 与迁移 ``p5a1s0s0e0t4`` 文件头。
+    ``seq`` 就是 ``body.shot_list[].seq``（从 1 起）—— P5.2 第 4 条要的
+    "一键回到对应任务书条目"靠它定位。
+
+    "到货"不在这里：它是商品/规格属性，走 ``POST /api/v1/variants/{id}/arrival``。
+    """
+    brief = content_brief.get_brief(db, brief_id)
+    if brief is None:
+        raise HTTPException(404, detail={"code": "BRIEF_NOT_FOUND",
+                                         "message": f"任务书不存在：{brief_id}"})
+    try:
+        row = content_brief.set_shot_state(
+            db, brief=brief, seq=seq, shoot_state=payload.shoot_state,
+            updated_by=payload.updated_by,
+            reshoot_reason=payload.reshoot_reason,
+            expected_version=payload.expected_version)
+    except content_brief.ContentBriefError as exc:
+        db.rollback()
+        raise _fail(exc)
+    db.commit()
+    merged = {s["seq"]: s for s in content_brief.merge_shot_progress(
+        brief.body, content_brief.list_shot_states(db, brief.id))}
+    return {"ok": True, "data": {
+        "progress": row.to_dict(),
+        "shot": merged.get(int(seq)),
     }}
 
 
