@@ -9,10 +9,13 @@ const BASE = "";
 export class AssetIndexApiError extends Error {
   code: string;
   hint: string;
-  constructor(message: string, code = "", hint = "") {
+  /** HTTP 状态码（0 = 没拿到应答）。乐观并发要区分 409 与别的失败，靠这个最稳。 */
+  status: number;
+  constructor(message: string, code = "", hint = "", status = 0) {
     super(message);
     this.code = code;
     this.hint = hint;
+    this.status = status;
   }
 }
 
@@ -26,7 +29,15 @@ async function http<T>(path: string, init?: RequestInit): Promise<T> {
       const body = await resp.json();
       const detail = body?.detail;
       if (typeof detail === "string") {
+        // ⚠️ P5 端点的错误体也可能是**字符串** `"<CODE>: <message>"`（见后端
+        //    `asset_shots._raise_for`：`HTTPException(status, f"{code}: {message}")`），
+        //    **不是** `{"code": ...}` 字典。这里把 CODE 抽出来 —— 少了这一步，
+        //    调用方拿到的 `code` 恒为空串，于是"409 乐观并发冲突"会被当成**普通失败**
+        //    处理：界面不会刷新、也不会说"别人改过了"，只会显示一句通用错误。
+        //    （实测踩过：批次 9 的 D10a 就因此变红 —— 那是**真缺陷**，不是注入。）
         message = detail;
+        const m = /^([A-Z][A-Z0-9_]{2,}):\s*([\s\S]*)$/.exec(detail);
+        if (m) { code = m[1]; message = m[2] || detail; }
       } else if (detail) {
         message = detail.message || message;
         code = detail.code || "";
@@ -37,7 +48,7 @@ async function http<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       /* ignore */
     }
-    throw new AssetIndexApiError(message, code, hint);
+    throw new AssetIndexApiError(message, code, hint, resp.status);
   }
   return resp.json() as Promise<T>;
 }
@@ -158,4 +169,33 @@ export function listAssetShots(assetId: number): Promise<{
   };
 }> {
   return http(`/api/v1/assets/${assetId}/shots`);
+}
+
+/** 人工调整镜头（契约 §11 ``PATCH /shots/{id}``）。
+ *
+ *  契约那一行写的是「区间、variant_ids、确认状态、expected_version」，行为是
+ *  「**重新验证时长与身份**」。三条必须照原样传出去、**不在这里替服务端判**：
+ *
+ *  - 区间合法性由**服务端现场重探原片**来判（前端自己拦下来 ⇒ "服务端真的在验"永远没被验过）；
+ *  - ``expected_version`` 是乐观并发：不符要能收到 409 ``SHOT_VERSION_CONFLICT``，
+ *    界面据此提示"别人改过了"而不是静默覆盖；
+ *  - ``status`` 里只有 ``EXCLUDED`` 是**人的动作**（自动流程永不产出它）。
+ */
+export function patchShot(
+  shotId: string,
+  payload: {
+    expected_version: number;
+    start_ms?: number;
+    end_ms?: number;
+    variant_ids?: string[];
+    status?: "READY" | "NEEDS_REVIEW" | "EXCLUDED";
+    /** 改边界时记进 ``boundary_producer`` 的 ``human:<actor>`` 后缀。 */
+    actor?: string;
+  },
+): Promise<{ ok: boolean; data: AssetShot }> {
+  return http(`/api/v1/shots/${encodeURIComponent(shotId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
 }

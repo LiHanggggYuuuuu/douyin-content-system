@@ -7,9 +7,9 @@ import type { FolderItem } from "../api";
 import type { Asset, SemanticItem, TagDict } from "../types";
 import { STATUS_META } from "../types";
 import {
-  confirmIdentity, declareIdentity, getAssetIdentity, unbindIdentity,
+  confirmIdentity, declareIdentity, getAssetIdentity, listAssetShots, patchShot, unbindIdentity,
 } from "../assetIndexApi";
-import type { AssetIdentity } from "../assetIndexApi";
+import type { AssetIdentity, AssetShot } from "../assetIndexApi";
 import { listProducts, listVariants } from "../productsApi";
 import type { ProductBrief, VariantBrief } from "../productsApi";
 
@@ -77,6 +77,23 @@ export default function AssetLibrary({ onOpenWorkspace }: Props) {
   const [idVariantIds, setIdVariantIds] = useState<string[]>([]);
   const [idConfirmBy, setIdConfirmBy] = useState("");
   const [idBusy, setIdBusy] = useState(false);
+
+  // P5 批次 9：镜头层（契约 §3 ``asset_shots`` / §11 ``PATCH /shots/{id}``；
+  // 主 PRD §9；验收 T21「**片段时间合法且口播边界可查看**」的**界面**落点）。
+  // ⚠️ 在此之前 `listAssetShots` 是**零调用点** —— 接口与用例都在，界面上看不到，
+  //    于是 T21 那句话只在 API 层成立。
+  const [shotPanel, setShotPanel] = useState<number | null>(null);
+  const [shotData, setShotData] = useState<{
+    asset_id: number; filename: string; shot_count: number; shots: AssetShot[];
+  } | null>(null);
+  const [shotBusy, setShotBusy] = useState(false);
+  const [shotActor, setShotActor] = useState("");
+  const [shotProductId, setShotProductId] = useState("");
+  const [shotVariantList, setShotVariantList] = useState<VariantBrief[]>([]);
+  const [shotPickIds, setShotPickIds] = useState<string[]>([]);
+  //: 每条镜头区间输入框的**草稿值**（秒）。不直接改 `shotData` —— 那会让"界面上显示的值"
+  //:  与"库里真实的值"混成一个，改错了看不出来。
+  const [shotEdits, setShotEdits] = useState<Record<string, { start: string; end: string }>>({});
 
   const [uploading, setUploading] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -157,6 +174,12 @@ export default function AssetLibrary({ onOpenWorkspace }: Props) {
     if (!idProductId) { setIdVariants([]); return; }
     listVariants(idProductId).then((r) => setIdVariants(r.items)).catch(() => setIdVariants([]));
   }, [idProductId]);
+
+  // P5 批次 9：镜头面板里的"标注商品规格"选择器（与身份面板共用同一批商品）
+  useEffect(() => {
+    if (!shotProductId) { setShotVariantList([]); return; }
+    listVariants(shotProductId).then((r) => setShotVariantList(r.items)).catch(() => setShotVariantList([]));
+  }, [shotProductId]);
 
   const onUpload = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -271,6 +294,142 @@ export default function AssetLibrary({ onOpenWorkspace }: Props) {
         ...Object.values(tagDict.D).flat().map((t) => t.name),
       ]
     : [];
+
+  // ------------------------------------------------------------------ 镜头层（P5 批次 9）
+
+  /** 读一次镜头并**同步重置区间草稿** —— 草稿若留着旧值，改完一次再看就是"界面在撒谎"。 */
+  const loadShots = useCallback(async (assetId: number) => {
+    const r = await listAssetShots(assetId);
+    setShotData(r.data);
+    setShotEdits(Object.fromEntries(r.data.shots.map((s) => [s.id, {
+      start: (s.start_ms / 1000).toFixed(2), end: (s.end_ms / 1000).toFixed(2),
+    }])));
+    return r.data;
+  }, []);
+
+  const openShotPanel = async (assetId: number) => {
+    if (shotPanel === assetId) { setShotPanel(null); setShotData(null); return; }
+    setShotPanel(assetId);
+    setShotData(null);
+    setShotActor("");
+    setShotPickIds([]);
+    try {
+      await ensureProducts();
+      await loadShots(assetId);
+    } catch (e) {
+      setToast({ msg: `读镜头失败: ${(e as Error).message}`, kind: "err" });
+    }
+  };
+
+  /** 把服务端拒绝的原因**照原样**显示出来；409 额外刷新一次并点明"别人改过了"。
+   *
+   *  ⚠️ 这里刻意**不**把 409 吞成"操作成功"、也不在前端"重试到成功"——
+   *     乐观并发的意义就是"不覆盖别人的改动"，重试等于把自己变成最后写入者。
+   */
+  const reportShotError = (e: unknown) => {
+    const err = e as Error & { code?: string; status?: number };
+    // 判据用 `code`（或 HTTP 409）—— **不要**用"消息里有没有版本字样"那种措辞判据。
+    if (err.code === "SHOT_VERSION_CONFLICT" || err.status === 409) {
+      setToast({
+        msg: `这个镜头刚被改过（${err.code || "409"}）：${err.message}`
+          + "（已刷新，请基于最新版本重来）",
+        kind: "err",
+      });
+      if (shotPanel !== null) void loadShots(shotPanel).catch(() => {});
+      return;
+    }
+    setToast({ msg: `没生效: ${err.message}`, kind: "err" });
+  };
+
+  const applyShotStatus = async (shotId: string, status: "READY" | "NEEDS_REVIEW" | "EXCLUDED") => {
+    if (shotPanel === null || !shotData) return;
+    const cur = shotData.shots.find((s) => s.id === shotId);
+    if (!cur) return;
+    setShotBusy(true);
+    try {
+      await patchShot(shotId, {
+        expected_version: cur.version, status, actor: shotActor.trim() || undefined,
+      });
+      await loadShots(shotPanel);
+      setToast({
+        msg: status === "EXCLUDED"
+          ? "已排除这个镜头（原片仍在库里、只保住它不被静默当合格镜头选走）"
+          : status === "READY" ? "已确认这个镜头的区间可用" : "已标为待复核",
+        kind: "ok",
+      });
+    } catch (e) { reportShotError(e); } finally { setShotBusy(false); }
+  };
+
+  /** 人工调整镜头区间（契约 §11）。
+   *
+   *  ⚠️ **刻意不在前端判越界**：契约要求的行为是「**重新验证时长**」，而那道闸在服务端
+   *     （它会现场重探原片，不信库里可能过期的时长）。前端自己拦下来，看起来"更友好"，
+   *     代价是"服务端到底有没有在验"这件事**永远没被验过** —— 文件被换掉时就会漏过去。
+   *     所以越界一律照发，由服务端拒、界面把原因显示出来。
+   */
+  const saveShotInterval = async (shot: AssetShot) => {
+    if (shotPanel === null || !shotData) return;
+    const ed = shotEdits[shot.id];
+    if (!ed) return;
+    if (!shotActor.trim()) {
+      setToast({
+        msg: "改镜头边界必须填「操作人」—— 边界会记成 human:<谁>，无记名改完分不清是机器切的还是人改的",
+        kind: "err",
+      });
+      return;
+    }
+    const startMs = Math.round(Number(ed.start) * 1000);
+    const endMs = Math.round(Number(ed.end) * 1000);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) {
+      setToast({ msg: "区间请填秒数（可带小数）", kind: "err" });
+      return;
+    }
+    setShotBusy(true);
+    try {
+      await patchShot(shot.id, {
+        expected_version: shot.version, start_ms: startMs, end_ms: endMs, actor: shotActor.trim(),
+      });
+      await loadShots(shotPanel);
+      setToast({
+        msg: `已改这条镜头的区间（服务端重新探测原片后通过；边界来源记为 human:${shotActor.trim()}）`,
+        kind: "ok",
+      });
+    } catch (e) { reportShotError(e); } finally { setShotBusy(false); }
+  };
+
+  /** T21「多商品有**显式标签**」：把选中规格标到某条镜头上（≥2 个会自动打 multi_product）。 */
+  const labelShotVariants = async (shot: AssetShot) => {
+    if (shotPanel === null) return;
+    if (shotPickIds.length === 0) { setToast({ msg: "先在上面选中至少一个规格", kind: "err" }); return; }
+    setShotBusy(true);
+    try {
+      await patchShot(shot.id, {
+        expected_version: shot.version, variant_ids: shotPickIds,
+        actor: shotActor.trim() || undefined,
+      });
+      await loadShots(shotPanel);
+      setToast({
+        msg: shotPickIds.length > 1
+          ? `已标注 ${shotPickIds.length} 个规格 ⇒ 显式打上 multi_product 标（不靠相似度猜）`
+          : "已标注这条镜头的商品规格",
+        kind: "ok",
+      });
+    } catch (e) { reportShotError(e); } finally { setShotBusy(false); }
+  };
+
+  const SHOT_STATUS_LABEL: Record<string, string> = {
+    READY: "可用", NEEDS_REVIEW: "待复核", EXCLUDED: "已排除",
+  };
+
+  /** 质量**信号**（不是评分）—— 照原样显示"最差信号 + 有哪几类"，由人决定可用与否。 */
+  const shotQuality = (s: AssetShot) => {
+    const q = s.quality as
+      | { summary?: { worst_severity?: string }; signals?: { kind?: string }[] } | null;
+    return {
+      worst: q?.summary?.worst_severity ?? null,
+      kinds: (q?.signals ?? []).map((x) => x.kind).filter((k): k is string => !!k),
+    };
+  };
 
   const readinessBadge = (a: Asset) => {
     const r = a.readiness;
@@ -519,6 +678,10 @@ export default function AssetLibrary({ onOpenWorkspace }: Props) {
                   <button className="btn sm" onClick={() => openIdPanel(a.id)}>
                     {idPanel === a.id ? "收起身份" : "身份…"}
                   </button>
+                  {/* P5 批次 9：镜头层（T21 口播边界可查看） */}
+                  <button className="btn sm" onClick={() => openShotPanel(a.id)}>
+                    {shotPanel === a.id ? "收起镜头" : "镜头…"}
+                  </button>
                 </div>
 
                 {idPanel === a.id && (
@@ -575,6 +738,134 @@ export default function AssetLibrary({ onOpenWorkspace }: Props) {
                     <div style={{ fontSize: 10, color: "var(--text-dim)", marginTop: 4 }}>
                       候选 ≠ 确认：未确认身份的素材不得进生产候选（T21）。
                     </div>
+                  </div>
+                )}
+
+                {/* P5 批次 9：镜头层面板 —— T21「片段时间合法且口播边界可查看」的界面落点。
+                    ⚠️ 三条语义必须保住：
+                    ① 区间合法性由**服务端现场重探原片**判（前端不自己拦）；
+                    ② 每条镜头带 version，PATCH 必须带上它（乐观并发，409 如实报）；
+                    ③ 「多商品」是**显式标签**，不靠相似度猜（§9）。 */}
+                {shotPanel === a.id && (
+                  <div className="card" id={`asset-shots-${a.id}`} style={{ padding: 8, marginTop: 6 }}>
+                    <div style={{ fontSize: 11, color: "var(--text-dim)" }}>
+                      镜头层{shotData ? `：共 ${shotData.shot_count} 个镜头` : "：读取中…"}
+                      · 区间改动会由服务端重新验证（现场重探原片）
+                    </div>
+
+                    {shotData && (
+                      <>
+                        <input type="text" placeholder="操作人（改镜头边界必填）" value={shotActor}
+                          onChange={(e) => setShotActor(e.target.value)}
+                          style={{ width: "100%", marginTop: 6, fontSize: 11 }} />
+
+                        <div style={{ fontSize: 10, color: "var(--text-dim)", marginTop: 4 }}>
+                          标注商品规格（T21「多商品有**显式标签**」）：选商品与规格 ⇒ 点某镜头的
+                          『标注为选中规格』。≥2 个会自动打 multi_product。
+                        </div>
+                        <select value={shotProductId}
+                          onChange={(e) => { setShotProductId(e.target.value); setShotPickIds([]); }}
+                          style={{ width: "100%", marginTop: 4, fontSize: 11 }}>
+                          <option value="">选商品…</option>
+                          {products.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                        </select>
+                        {shotVariantList.length > 0 && (
+                          <div style={{ marginTop: 4 }}>
+                            {shotVariantList.map((v) => (
+                              <label key={v.id} style={{ display: "block", fontSize: 11 }}>
+                                <input type="checkbox" checked={shotPickIds.includes(v.id)}
+                                  onChange={(e) => setShotPickIds(e.target.checked
+                                    ? [...shotPickIds, v.id]
+                                    : shotPickIds.filter((x) => x !== v.id))} />{" "}
+                                {v.variant_key}
+                              </label>
+                            ))}
+                          </div>
+                        )}
+
+                        {shotData.shots.map((s, i) => {
+                          const q = shotQuality(s);
+                          const refs = (s.transcript_refs || []) as Record<string, unknown>[];
+                          return (
+                            <div key={s.id} id={`asset-shot-${s.id}`} className="card"
+                              style={{
+                                padding: 6, marginTop: 6,
+                                borderColor: s.status === "EXCLUDED" ? "var(--bad)" : undefined,
+                              }}>
+                              <div style={{ fontSize: 11, display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                                <b>镜 {i + 1}</b>
+                                <span>{(s.start_ms / 1000).toFixed(2)}–{(s.end_ms / 1000).toFixed(2)}s</span>
+                                <span style={{ color: "var(--text-dim)" }}>时长 {(s.duration_ms / 1000).toFixed(2)}s</span>
+                                <span className="badge" style={{
+                                  borderColor: s.status === "READY" ? "var(--good)"
+                                    : s.status === "EXCLUDED" ? "var(--bad)" : "var(--warn)",
+                                  color: s.status === "READY" ? "var(--good)"
+                                    : s.status === "EXCLUDED" ? "var(--bad)" : "var(--warn)",
+                                }}>
+                                  {SHOT_STATUS_LABEL[s.status] || s.status}
+                                </span>
+                                <span style={{ color: "var(--text-dim)" }}>v{s.version}</span>
+                                {s.boundary_producer && (
+                                  <span style={{ color: "var(--text-dim)" }}>边界：{s.boundary_producer}</span>
+                                )}
+                                {(s.variant_ids || []).length > 1 && (
+                                  <span className="badge" style={{ borderColor: "var(--accent)", color: "var(--accent)" }}>
+                                    多商品 ×{(s.variant_ids || []).length}
+                                  </span>
+                                )}
+                                {(s.variant_ids || []).length === 1 && (
+                                  <span className="badge">规格 {String(s.variant_ids[0]).slice(0, 8)}</span>
+                                )}
+                              </div>
+
+                              {q.worst && (
+                                <div style={{ fontSize: 10, color: "var(--warn)", marginTop: 3 }}>
+                                  质量信号：最差 {q.worst}（{q.kinds.join(" / ") || "无明细"}）—— 是信号不是评分，由人确认
+                                </div>
+                              )}
+
+                              <div style={{ fontSize: 10, marginTop: 3 }}>
+                                {refs.length === 0 ? (
+                                  <span style={{ color: "var(--text-dim)" }}>口播边界：本镜区间内没有句子</span>
+                                ) : refs.map((t, k) => (
+                                  <div key={k}>
+                                    · {(Number(t.start_ms) / 1000).toFixed(2)}–{(Number(t.end_ms) / 1000).toFixed(2)}s：「{String(t.text ?? "")}」
+                                    {t.clipped === true && (
+                                      <span style={{ color: "var(--warn)" }}>
+                                        （被镜头边界切断，直接按镜头裁切会破句）
+                                      </span>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+
+                              <div style={{ display: "flex", gap: 4, marginTop: 5, alignItems: "center", flexWrap: "wrap" }}>
+                                <input type="text" value={shotEdits[s.id]?.start ?? ""}
+                                  onChange={(e) => setShotEdits((p) => ({
+                                    ...p, [s.id]: { start: e.target.value, end: p[s.id]?.end ?? "" },
+                                  }))} style={{ width: 54, fontSize: 11 }} title="起点（秒）" />
+                                <span style={{ fontSize: 11 }}>–</span>
+                                <input type="text" value={shotEdits[s.id]?.end ?? ""}
+                                  onChange={(e) => setShotEdits((p) => ({
+                                    ...p, [s.id]: { start: p[s.id]?.start ?? "", end: e.target.value },
+                                  }))} style={{ width: 54, fontSize: 11 }} title="终点（秒）" />
+                                <span style={{ fontSize: 11, color: "var(--text-dim)" }}>秒</span>
+                                <button className="btn sm" disabled={shotBusy}
+                                  onClick={() => saveShotInterval(s)}>保存区间</button>
+                                <button className="btn sm" disabled={shotBusy}
+                                  onClick={() => applyShotStatus(s.id, "READY")}>可用</button>
+                                <button className="btn sm" disabled={shotBusy}
+                                  onClick={() => applyShotStatus(s.id, "NEEDS_REVIEW")}>待复核</button>
+                                <button className="btn sm" disabled={shotBusy}
+                                  onClick={() => applyShotStatus(s.id, "EXCLUDED")}>排除</button>
+                                <button className="btn sm" disabled={shotBusy}
+                                  onClick={() => labelShotVariants(s)}>标注为选中规格</button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </>
+                    )}
                   </div>
                 )}
 
