@@ -20,6 +20,13 @@
    「未列表的普通详情/列表 GET 可按同规范补充，**不得新增隐式业务动作**」⇒ 允许，
    且**无副作用**（不重排、不落库；候选明细是**重算**出来的只读快照）。
 
+3. ``POST /edit-plans/{plan_id}/render`` —— T23 的渲染入口（契约 §11 新增的显式动作）。
+   行为逐字对齐 T23：**FFmpeg 直出与剪映草稿读同一份 EditPlan**；节拍取**实际 BGM** 的
+   节拍点；卡点**不切断口播**；字幕按**可配置内部安全区**排版。
+   - 缺必需段的计划（``NEEDS_INPUT``）⇒ **拒绝渲染**（``409 PLAN_NEEDS_INPUT``）；
+   - ``dry_run=true`` ⇒ 只回"将会怎么做"，**零副作用**。
+   业务逻辑全在 ``services/render_plan.py``；本模块只做状态码映射。
+
 ⚠️ **入参口径的一处解释（写出来免得日后对不上账）**
 --------------------------------------------------
 契约里 ``brief_version`` 是简写（契约 §7 的文档里叫 ``brief_version_id``）。本工程的任务书
@@ -48,7 +55,7 @@ from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..models import ContentBrief
-from ..services import edit_plan
+from ..services import edit_plan, render_plan
 
 router = APIRouter(prefix="/api/v1", tags=["edit-plans"])
 
@@ -58,7 +65,13 @@ _ERROR_STATUS = {
     "BRIEF_NOT_FOUND": 404,
     "BRIEF_VERSION_NOT_FOUND": 404,
     "PLAN_NOT_FOUND": 404,
-    # 其余（BRIEF_HAS_NO_SHOT_LIST）走默认 400：那是"请求本身不对"。
+    # T23 渲染：缺必需段是**状态冲突**（计划本身合法，只是不具备渲染条件）⇒ 409
+    "PLAN_NEEDS_INPUT": 409,
+    # 素材文件缺失：同样是"当前状态不允许"，不是请求写错 ⇒ 409
+    "ASSET_FILE_MISSING": 409,
+    "FFMPEG_FAILED": 500,
+    "OUTPUT_MISSING": 500,
+    # 其余（BRIEF_HAS_NO_SHOT_LIST / BAD_MODE）走默认 400：那是"请求本身不对"。
 }
 
 
@@ -145,3 +158,38 @@ def get_edit_plan(plan_id: str, db: Session = Depends(get_db)):
         # ⚠️ 只读端点**不渲染**、不改 status；这里回一个显式的"没有副作用"标记
         "side_effects": None,
     }}
+
+
+class RenderRequest(BaseModel):
+    """``POST /edit-plans/{plan_id}/render`` 的入参（T23）。
+
+    ⚠️ ``dry_run=True`` 时**只回答"将会怎么做"**（解析结果 + 命令摘要 + 字幕几何），
+    **不落 ``video_outs``、不建草稿目录、不写临时文件**。
+    """
+
+    #: ``ffmpeg`` 直出 mp4；``draft`` 生成剪映草稿。二者读**同一份**计划。
+    mode: str = Field(default="ffmpeg", pattern="^(ffmpeg|draft)$")
+    dry_run: bool = False
+    add_subtitle: bool = True
+    #: 是否按 BGM 的**真实节拍**卡点（不切断口播）。
+    beat_sync: bool = True
+    draft_name: str | None = None
+
+
+@router.post("/edit-plans/{plan_id}/render")
+def render_edit_plan(plan_id: str, payload: RenderRequest | None = None,
+                     db: Session = Depends(get_db)):
+    """按计划渲染（FFmpeg 直出 / 剪映草稿）。缺必需段的计划**拒绝渲染**。"""
+    payload = payload or RenderRequest()
+    plan = edit_plan.get_plan(db, plan_id)
+    if plan is None:
+        raise _fail("PLAN_NOT_FOUND", f"计划不存在：{plan_id}", "先 GET /api/v1/edit-plans 列表")
+    try:
+        result = render_plan.render(
+            db, plan, mode=payload.mode, dry_run=payload.dry_run,
+            add_subtitle=payload.add_subtitle, beat_sync=payload.beat_sync,
+            draft_name=payload.draft_name)
+    except render_plan.RenderError as exc:
+        db.rollback()
+        raise _fail(exc.code, exc.message, exc.hint)
+    return {"ok": bool(result.get("ok")), "data": result}

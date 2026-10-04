@@ -16,6 +16,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
+from .. import config
 from .jianying_draft import (
     ScriptFile, DraftFolder, VideoSegment, TextSegment, AudioSegment,
     VideoMaterial, AudioMaterial, TrackType, Timerange, TextStyle, TextBorder,
@@ -37,6 +38,25 @@ DEFAULT_RECIPE = {
 
 
 def _draft_root() -> Path | None:
+    """草稿根目录。**显式配置优先**，否则探测本机剪映默认位置。
+
+    ⚠️ 为什么要有配置覆盖（``DCC_JIANYING_DRAFT_ROOT``）：
+    - 本机实测**两个默认探测根都不存在**（未装剪映）⇒ 没有覆盖就永远写不出草稿；
+    - 测试/演练必须把草稿写到**临时目录**，否则会污染真实剪映工程
+      （那是"对生产环境的外部副作用"，不是测试该有的行为）。
+
+    配置了但目录不存在 ⇒ **主动创建**（剪映自己也会建该根）。创建失败才返回 ``None``，
+    由 ``build_draft`` 如实回一条 ``ok=False``，而不是静默换个位置写。
+    """
+    override = (getattr(config, "JIANYING_DRAFT_ROOT", "") or "").strip()
+    if override:
+        p = Path(override)
+        if not p.exists():
+            try:
+                p.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                return None
+        return p
     cands = [
         Path.home() / "AppData/Local/JianyingPro/User Data/Projects/com.lveditor.draft",
         Path.home() / "AppData/Local/JianyingPro/Projects/com.lveditor.draft",

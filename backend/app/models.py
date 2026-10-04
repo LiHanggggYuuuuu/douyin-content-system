@@ -186,6 +186,12 @@ class VideoOut(Base):
     # ⚠️ **可空**：P6.1 之前的成片（含 ``LEGACY_UNBOUND``）与预览成片都没有计划
     #    ⇒ 留 NULL，**不回填、不编造"当时用的是哪份计划"**（与 ``content_hash`` 同理）。
     plan_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    # P6.3（T23）：本次渲染**实际用的 FFmpeg 步骤**（参数数组的逐条摘要 + 返回码 + plan_hash）。
+    # 实施手册 §10 P6.2：「使用**参数数组**调用进程…**保存编码命令摘要**」。
+    # ⚠️ 可空且**不回填**：老成片当时没有这个事实，留 NULL，不拿"现在跑一遍的命令"顶替。
+    # ⚠️ 契约 §3 的目标落点是 ``render_versions``；本列是**该概念的扩展列映射**
+    #    （见 ``alembic/versions/p6a1r0e0n0d1_render_command.py`` 的逐项映射表）。
+    render_command: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now())
 
 

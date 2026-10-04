@@ -103,6 +103,10 @@ LEGACY_MISSING_COLUMNS = {
         # ⚠️ P6.1：``video_outs.plan_id`` 是同一种"掩盖分支"陷阱 ——
         #    遗留库本来就没有计划，留 NULL 才是历史事实。
         "plan_id",
+        # ⚠️ P6.3：``video_outs.render_command`` 同理 —— 遗留成片当时**没有**
+        #    渲染命令这个事实，NULL 才对。不真的从遗留库删掉，迁移里的
+        #    add_column 分支就永远跑不到，而用例照样全绿。
+        "render_command",
     ),
     "viral_videos": ("local_path",),
 }

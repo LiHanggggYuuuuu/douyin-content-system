@@ -157,7 +157,12 @@ DEFAULT_PIXEL_FORMAT = "yuv420p"
 
 #: 主 PRD §10 C-02：「9:16首版建议区域x=8%–85%、y=55%–78%，**这是内部预设**，
 #: 不是平台保证。用户可用实际发布预览调整安全区。」—— 归一化 (x0, y0, x1, y1)。
-DEFAULT_SAFE_AREA: tuple[float, float, float, float] = (0.08, 0.55, 0.85, 0.78)
+#:
+#: ⚠️ **单一来源**：取值来自 ``config.SUBTITLE_SAFE_AREA``（可被
+#: ``DCC_SUBTITLE_SAFE_AREA`` 覆盖）。渲染端（``render_plan``）与判据端
+#: （本模块）**必须读同一个值** —— 否则"按 A 排版、按 B 判越界"会让这条判据
+#: 在两边各自成立却对不上。这里只是把那个值**再导出**一次，不改写。
+DEFAULT_SAFE_AREA: tuple[float, float, float, float] = tuple(config.SUBTITLE_SAFE_AREA)  # type: ignore[assignment]
 
 _PROBE_TIMEOUT_S = 60
 _DECODE_TIMEOUT_S = 600

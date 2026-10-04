@@ -97,6 +97,46 @@ VIRAL_DL_DIR.mkdir(parents=True, exist_ok=True)
 # 上传限制
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "2048"))
 
+
+# ============ P6 渲染与草稿（主 PRD §10 C-02；T23）============
+def _parse_box(raw: str | None, default: tuple[float, float, float, float]
+               ) -> tuple[float, float, float, float]:
+    """解析 ``x0,y0,x1,y1`` 归一化框；不合法一律**回落默认**。
+
+    ⚠️ 只有"四值都能解析、都落在 0–1、且 x1>x0、y1>y0"时才认账。
+    一个写错的安全区若被静默接受，会让"字幕不越界"这条判据在**错误的框**上恒真
+    —— 那是把缺陷写进规格。回落默认后由渲染证据去暴露"用的是默认而非你配的值"。
+    """
+    if not raw or not str(raw).strip():
+        return default
+    try:
+        parts = [float(v) for v in str(raw).replace(" ", "").split(",")]
+    except (TypeError, ValueError):
+        return default
+    if len(parts) != 4:
+        return default
+    x0, y0, x1, y1 = parts
+    if not (0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0):
+        return default
+    return (x0, y0, x1, y1)
+
+
+#: 字幕安全区（归一化 ``x0,y0,x1,y1``）。
+#:
+#: 主 PRD §10 C-02 原文：「9:16首版建议区域 x=8%–85%、y=55%–78%，**这是内部预设**，
+#: 不是平台保证。用户可用实际发布预览调整安全区。」
+#: ⇒ 它是**可配置的内部默认**，**不是**平台官方规范 —— 所以可被 env 覆盖，
+#:    且任何报告里都必须照这个身份描述它（不许写成"抖音官方安全区"）。
+#: env ``DCC_SUBTITLE_SAFE_AREA``（形如 ``0.08,0.55,0.85,0.78``）。
+SUBTITLE_SAFE_AREA: tuple[float, float, float, float] = _parse_box(
+    os.getenv("DCC_SUBTITLE_SAFE_AREA"), (0.08, 0.55, 0.85, 0.78))
+
+#: 剪映草稿根目录。空串 = **未配置**（回落 ``draft_builder._draft_root`` 的探测候选）。
+#: 存在的理由：①测试/演练必须能把它指向临时目录，否则"生成草稿"会污染真实剪映工程；
+#: ②本机未装剪映时两个默认探测根都不存在 ⇒ 没有这层覆盖就永远写不出草稿。
+#: env ``DCC_JIANYING_DRAFT_ROOT``。
+JIANYING_DRAFT_ROOT = os.getenv("DCC_JIANYING_DRAFT_ROOT", "").strip()
+
 # ============ P2 只读选品源（契约 §2）============
 # 安全约束：来源路径是**管理员本机设置**，不得由任意 HTTP 请求提供。
 # 因此这里只从环境变量或本机探测取值，API 层不接受请求体传入路径。

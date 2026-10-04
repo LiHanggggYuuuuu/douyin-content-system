@@ -142,18 +142,46 @@ def transcribe_strict(video_path: str, language: str = "zh") -> list[dict]:
             f"转写失败：{type(exc).__name__}: {exc}") from exc
 
 
-def to_ass(segments: list[dict], out_path: str | Path, font_size: int = 58) -> str:
-    """生成 ASS 字幕文件（底部居中，描边）。返回路径。"""
+def to_ass(segments: list[dict], out_path: str | Path, font_size: int = 58, *,
+           safe_area: tuple[float, float, float, float] | None = None,
+           play_res: tuple[int, int] = (1080, 1920)) -> str:
+    """生成 ASS 字幕文件（底部居中，描边）。返回路径。
+
+    ``safe_area``（归一化 ``x0,y0,x1,y1``）**可选**：
+    - 不给 ⇒ 保持**旧行为**（Alignment=2、MarginL/R/V 全 60）—— 既有成片链路零改动；
+    - 给了 ⇒ 按安全区算边距，让字幕块**落在框内**：底部对齐（Alignment=2），
+      ``MarginV = (1-y1)·H``、``MarginL = x0·W``、``MarginR = (1-x1)·W``。
+      这样字幕的**底边**贴 y1、左右贴 x0/x1，正落在内部预设区里。
+
+    ⚠️ 安全区只是**排版约束**：它不改变字号，所以超长文本仍可能**横向上**溢出
+    安全区（字号是另一回事）。真正的"不越界"由渲染后的几何判据
+    （``quality_gate`` 的 ``subtitles_within_safe_area``）来判，这里只负责**按框排版**。
+    """
     out_path = Path(out_path)
+    width, height = int(play_res[0]), int(play_res[1])
+
+    if safe_area is None:
+        alignment, margin_l, margin_r, margin_v = 2, 60, 60, 60
+    else:
+        x0, y0, x1, y1 = safe_area
+        alignment = 2                                  # 底部居中
+        margin_l = int(round(x0 * width))
+        margin_r = int(round((1.0 - x1) * width))
+        margin_v = int(round((1.0 - y1) * height))
+        # 归一化的合法性由调用方（config._parse_box）保证；这里只做一次防御性夹取，
+        # 免得把负边距写进 ASS（负 MarginV 会把字幕推到画面外）。
+        margin_l, margin_r = max(0, margin_l), max(0, margin_r)
+        margin_v = max(0, margin_v)
+
     lines = [
         "[Script Info]",
         "ScriptType: v4.00+",
-        "PlayResX: 1080",
-        "PlayResY: 1920",
+        f"PlayResX: {width}",
+        f"PlayResY: {height}",
         "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-        f"Style: Default, Microsoft YaHei, {font_size}, &H00FFFFFF, &H000000FF, &H00000000, &H80000000, 1, 0, 0, 0, 100, 100, 0, 0, 1, 3, 1, 2, 60, 60, 60, 1",
+        f"Style: Default, Microsoft YaHei, {font_size}, &H00FFFFFF, &H000000FF, &H00000000, &H80000000, 1, 0, 0, 0, 100, 100, 0, 0, 1, 3, 1, {alignment}, {margin_l}, {margin_r}, {margin_v}, 1",
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
