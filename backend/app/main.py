@@ -13,7 +13,8 @@ from .api import (asset_identity as asset_identity_api,
                   asset_shots as asset_shots_api,
                   assets as assets_api, attribution as attribution_api,
                   content_briefs as content_briefs_api,
-                  discovery as discovery_api, editing as editing_api,
+                  discovery as discovery_api,
+                  edit_plans as edit_plans_api, editing as editing_api,
                   health as health_api,
                   jobs as jobs_api, maintenance as maintenance_api,
                   multimodal as multimodal_api,
@@ -120,6 +121,11 @@ app.include_router(content_briefs_api.router)
 # 机械必检与人工复核**分字段存**；``publishable`` 只是算出来的结论，
 # **不改** ``video_outs.status``（原文：异常导致 QUALITY_FAILED，不自动标记可发布）。
 app.include_router(renders_api.router)
+# P6 新增：统一剪辑计划（契约 §3 ``edit_plans`` / §7 ``EditPlan`` / §11）。
+# 把 T22 的选材结果落成**一份**计划，供 FFmpeg 直出与剪映草稿共用（时间/字幕/裁剪/BGM 同源）。
+# ⚠️ 本入口**只排计划、不渲染**：缺必需段返回可审阅缺口（``NEEDS_INPUT``），
+# 不碰 ``video_outs``（渲染是后续批次、``POST /edit-plans/{id}/render``）。
+app.include_router(edit_plans_api.router)
 
 # 媒体文件静态访问（仅本机）
 config.MEDIA_DIR.mkdir(parents=True, exist_ok=True)

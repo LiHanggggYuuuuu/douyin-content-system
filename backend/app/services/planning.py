@@ -238,6 +238,9 @@ class Candidate:
     known_weight: float          # 进了分母的权重合计
     coverage: float              # known_weight / 1.0
     insufficient_evidence: bool  # coverage < 门槛 ⇒ 不参与"最优"竞争
+    #: 该镜头里有没有**观测到的**口播（``transcript_refs`` 有文本）。
+    #: 用来定 §7 的 ``audio_mode``：必需口播 ⇒ 必须原声；否则没口播就静音。
+    has_speech: bool = False
 
     @property
     def interval(self) -> tuple[int, int, int]:
@@ -258,6 +261,7 @@ class Candidate:
             "total": self.total, "known_weight": round(self.known_weight, 4),
             "coverage": round(self.coverage, 4),
             "insufficient_evidence": self.insufficient_evidence,
+            "has_speech": self.has_speech,
         }
 
 
@@ -404,6 +408,7 @@ def score_candidate(
         variant_ids=tuple(shot.variant_ids or []), dimensions=dims,
         total=total, known_weight=known_weight, coverage=coverage,
         insufficient_evidence=coverage < MIN_SELECTION_COVERAGE,
+        has_speech=_speech_present(shot),
     )
 
 

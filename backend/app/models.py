@@ -182,6 +182,10 @@ class VideoOut(Base):
     #   review_report  ← render_versions.review_report（人工复核签署）
     quality_report: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     review_report: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # P6.1：这份成片由哪份 ``edit_plans`` 渲染而来（契约 §3 ``render_versions.plan_id``）。
+    # ⚠️ **可空**：P6.1 之前的成片（含 ``LEGACY_UNBOUND``）与预览成片都没有计划
+    #    ⇒ 留 NULL，**不回填、不编造"当时用的是哪份计划"**（与 ``content_hash`` 同理）。
+    plan_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now())
 
 
@@ -849,6 +853,119 @@ class ContentBriefShotState(Base):
             "updated_by": self.updated_by, "version": self.version,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class EditPlan(Base):
+    """统一剪辑计划（契约 §3 ``edit_plans``、§7 ``EditPlan契约``；主 PRD §10；T22/T23）。
+
+    契约 §3 那一行的原文是：
+
+        | edit_plans | id,brief_id,version,input_hash,seed,segments,quality_constraints,status
+          | **严格引用asset_shot及区间** |
+
+    契约给的八列**全部落成同名列**。实施者新增的列（契约要求"在迁移报告中逐项说明映射"）：
+
+    - ``brief_version`` —— 这本计划是**照着任务书的哪一版**排的。契约只给 ``brief_id``，
+      但 §7 的文档里要 ``brief_version_id``，且「**版本改变使未渲染计划待复核**」这条
+      约束必须能查得到 ⇒ 单独成列，参与幂等键。
+    - ``source_refs`` —— 排计划时**钉住**的上游输入（``template_version_id`` /
+      ``fact_version_ids``）。与 ``brief.body`` 里的同名字段同源，但**冻结在计划里**：
+      上游改了事实/模板之后，读这份计划仍能看到"当时用的是哪一版"
+      （T35 的 ``STALE_INPUT`` 判定要靠它，本批只负责把它冻住）。
+    - ``created_by`` —— 谁触发的这次排计划（``api:<actor>`` / ``seed:<n>``）。
+
+    ⚠️ **不建外键**：``brief_id`` 用字符串，与 ``content_briefs`` / ``asset_shots``
+    一致 —— 计划是**一次性输入的快照**，不该因为上游删了任务书就级联消失。
+
+    ⚠️ ``status`` 取值：``NEEDS_INPUT``（缺必需段，**不渲染**）/ ``NEEDS_REVIEW``
+    （可渲染，等店主预览）/ ``SUPERSEDED``（同一任务书出了更新的一版）。**没有**
+    "已渲染" —— 渲染是 ``render_versions`` 的事，本表不接状态机。
+    """
+
+    __tablename__ = "edit_plans"
+    __table_args__ = (
+        # 幂等键：同一任务书版本 + 同一输入指纹 + 同一 seed ⇒ 同一份计划
+        UniqueConstraint("brief_id", "brief_version", "input_hash", "seed",
+                         name="uq_edit_plans_input"),
+        CheckConstraint("version > 0", name="ck_edit_plans_version_positive"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    brief_id: Mapped[str] = mapped_column(String(36), index=True)
+    brief_version: Mapped[int] = mapped_column(Integer, default=1)
+    #: 同一任务书的第几版计划（改候选/换 seed 会 +1；旧版转 SUPERSEDED）
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    #: 镜头池状态的指纹（``planning.compute_input_version``）—— 任一条镜头改了区间/状态即变
+    input_hash: Mapped[str] = mapped_column(String(64), index=True)
+    seed: Mapped[int] = mapped_column(Integer, default=0)
+    #: 契约 §7 的 ``segments``：每项**严格引用 asset_shot 及区间**
+    #: （``shot_id`` / ``asset_id`` / ``source_in_ms`` / ``source_out_ms`` / ``timeline_in_ms``）
+    segments: Mapped[list] = mapped_column(JSON, default=list)
+    #: 质检/渲染约束与缺口：``{required_sections, missing_sections, render, bgm}``
+    quality_constraints: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="NEEDS_REVIEW", index=True)
+    #: 钉住的上游输入：``{template_version_id, fact_version_ids, objective}``
+    source_refs: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow,
+                                                 onupdate=_utcnow)
+
+    @property
+    def brief_version_id(self) -> str:
+        """契约 §7 的 ``brief_version_id`` —— 用 ``brief_id`` + 版本号合成（无新表）。"""
+        return f"{self.brief_id}-v{self.brief_version}"
+
+    @property
+    def total_duration_ms(self) -> int:
+        if not self.segments:
+            return 0
+        return max(int(s.get("timeline_in_ms", 0)) + int(s.get("source_out_ms", 0))
+                   - int(s.get("source_in_ms", 0)) for s in self.segments)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "brief_id": self.brief_id,
+            "brief_version": self.brief_version, "version": self.version,
+            "input_hash": self.input_hash, "seed": self.seed,
+            "segments": list(self.segments or []),
+            "quality_constraints": self.quality_constraints,
+            "status": self.status, "source_refs": self.source_refs,
+            "created_by": self.created_by,
+            "total_duration_ms": self.total_duration_ms,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+    def to_document(self) -> dict:
+        """渲染成**契约 §7 的 EditPlan 形状**（FFmpeg 直出与剪映草稿的共同输入）。"""
+        segs = []
+        for s in self.segments or []:
+            segs.append({
+                "section_id": s.get("section_id"), "label": s.get("label"),
+                "shot_id": s.get("shot_id"), "asset_id": s.get("asset_id"),
+                "source_in_ms": s.get("source_in_ms"),
+                "source_out_ms": s.get("source_out_ms"),
+                "timeline_in_ms": s.get("timeline_in_ms"),
+                "variant_ids": list(s.get("variant_ids") or []),
+                "audio_mode": s.get("audio_mode"), "claim_ids": list(s.get("claim_ids") or []),
+                "match_reasons": list(s.get("match_reasons") or []),
+                "required": bool(s.get("required")),
+            })
+        qc = self.quality_constraints or {}
+        return {
+            "brief_version_id": self.brief_version_id,
+            "template_version_id": (self.source_refs or {}).get("template_version_id"),
+            "fact_version_ids": list((self.source_refs or {}).get("fact_version_ids") or []),
+            "seed": self.seed,
+            "segments": segs,
+            "bgm": qc.get("bgm") or {"asset_id": None, "beat_ids": [], "ducking": True},
+            "subtitles": [],
+            "render": qc.get("render") or {"width": 1080, "height": 1920, "fps": 30,
+                                           "codec": "h264", "pixel_format": "yuv420p"},
+            "status": self.status,
+            "missing_sections": list(qc.get("missing_sections") or []),
         }
 
 

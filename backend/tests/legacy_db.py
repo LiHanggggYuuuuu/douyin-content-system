@@ -69,6 +69,9 @@ NON_LEGACY_TABLES = (
     # ⚠️ 子表在父表**之前**：content_brief_shot_states 有指向 content_briefs 的外键
     "content_brief_shot_states",
     "content_briefs",
+    # P6.1 统一剪辑计划（纯新增表；无新列落在既有表上，
+    # 唯一例外是 video_outs.plan_id —— 它记在 LEGACY_MISSING_COLUMNS 里）
+    "edit_plans",
 )
 
 # 兼容旧名（P1 时期的调用点）
@@ -97,6 +100,9 @@ LEGACY_MISSING_COLUMNS = {
         #    否则迁移里 add_column 的那条分支永远跑不到而用例照样全绿。
         "quality_report",
         "review_report",
+        # ⚠️ P6.1：``video_outs.plan_id`` 是同一种"掩盖分支"陷阱 ——
+        #    遗留库本来就没有计划，留 NULL 才是历史事实。
+        "plan_id",
     ),
     "viral_videos": ("local_path",),
 }
@@ -132,7 +138,9 @@ def build_legacy_db(db_path: Path, *, with_rows: bool = True) -> None:
                     "ix_assets_content_hash", "ix_assets_rights_scope",
                     "ix_asset_shots_asset_id", "ix_asset_shots_status",
                     "ix_content_briefs_brief_key", "ix_content_briefs_status",
-                    "ix_content_brief_shot_states_brief_id"):
+                    "ix_content_brief_shot_states_brief_id",
+                    # P6.1：索引指向 plan_id，必须先于 DROP COLUMN
+                    "ix_video_outs_plan_id"):
             conn.exec_driver_sql(f'DROP INDEX IF EXISTS "{idx}"')
         for table, cols in LEGACY_MISSING_COLUMNS.items():
             for col in cols:
