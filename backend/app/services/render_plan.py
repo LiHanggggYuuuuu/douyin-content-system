@@ -37,13 +37,14 @@ import json
 import shutil
 import subprocess
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Sequence
 
 from .. import config
 from ..models import Asset, AssetShot, EditPlan, VideoOut
 from . import beat as beat_svc
-from . import draft_builder, subtitle
+from . import draft_builder, quality_gate, subtitle
 
 #: 卡点容差：距边界多少毫秒内的节拍才值得为它裁剪。
 DEFAULT_BEAT_TOLERANCE_MS = 300
@@ -61,6 +62,14 @@ CJK_WIDTH_RATIO = 1.00
 ASCII_WIDTH_RATIO = 0.55
 
 DEFAULT_OUT_DIRNAME = "outs"
+
+#: T24 的**"计划时长"口径**：本次渲染**打算产出**的时间线长度（卡点之后）。
+#:
+#: 为什么不用计划的 base 长度：卡点**只裁不延**（T23 的正常行为），base 与实际
+#: 天然差 Σ(裁剪量)。用 base 就会把"正常卡点"判成"时长不符"。真正的判据是
+#: **"文件时长 == 我们让 ffmpeg 产出的时长"** —— 两侧独立取源（意图 vs ffprobe 实测），
+#: 错的是编码/封装丢帧这一类，而不是卡点。
+DURATION_BASIS_AFTER_BEAT_SNAP = "plan_timeline_after_beat_snap"
 
 
 def _cleanup_dir(path) -> None:
@@ -630,6 +639,87 @@ def segments_echo(segments: Sequence[dict], durs_ms: Sequence[int]) -> list[dict
     } for i, s in enumerate(segments)]
 
 
+# ------------------------------------------------------------------ T24 机械必检（接线）
+def build_qa_spec(
+    doc: dict, resolved: Sequence[dict], layout: dict,
+    *, durations_ms: Sequence[int] | None = None,
+    safe_area: tuple[float, float, float, float] | None = None,
+) -> quality_gate.RenderSpec:
+    """构造 T24 机械必检的**期望值**。三处**独立取源**，缺一条判据就会恒成立：
+
+    1. ``output_sections`` = 本次渲染**实际写入**的段落 id（来自 ``resolved``，即渲染
+       过程自己的产物），**不是**抄计划里的 ``segments`` —— 抄了就成"拿计划自证计划"，
+       "必需段有没有丢"这条判据就永远成立。
+    2. ``subtitle_boxes`` = 本次**真实排版**的几何框（来自 ``layout``）。契约 §7 的
+       ``subtitles`` 是空数组，拿它判等于没判。
+    3. ``duration_ms`` = 本次渲染**打算产出**的时间线长度（卡点后），而实测时长由
+       ffprobe 读**文件**得到 —— 意图与实测两侧独立取源。
+    """
+    spec = quality_gate.spec_from_plan(
+        doc,
+        output_sections=[str(s["section_id"]) for s in resolved if s.get("section_id")],
+        safe_area=(tuple(safe_area) if safe_area is not None
+                   else tuple(config.SUBTITLE_SAFE_AREA)),
+    )
+    boxes = tuple(
+        (float(i["x0"]), float(i["y0"]), float(i["x1"]), float(i["y1"]))
+        for i in (layout.get("items") or []) if {"x0", "y0", "x1", "y1"} <= set(i)
+    )
+    spec = replace(spec, subtitle_boxes=boxes)
+    if durations_ms is not None:
+        planned = int(sum(int(d) for d in durations_ms))
+        if planned > 0:
+            spec = replace(spec, duration_ms=planned)
+    return spec
+
+
+def run_qa(
+    db, *, doc: dict, resolved: Sequence[dict], layout: dict,
+    out_path: Path | str, durations_ms: Sequence[int],
+) -> dict:
+    """T24：把**本次渲染出来的成片**接进机械必检（接线，不是另写一份判据）。
+
+    ⚠️ **质检本身失败也必须如实记**：异常一律落成 ``NOT_EVALUATED`` + 原因，
+    绝不静默变成"没有质检" —— 那会被下游读成"没问题"。返回的 dict 直接进
+    ``video_outs.quality_report``。
+    """
+    try:
+        spec = build_qa_spec(doc, resolved, layout, durations_ms=durations_ms)
+        verdict = quality_gate.gate_file(str(out_path), spec, db=db)
+        report = verdict.as_dict()
+    except Exception as exc:  # noqa: BLE001 —— 如实记，不吞
+        return {
+            "status": quality_gate.NOT_EVALUATED, "code": None, "ok": False,
+            "publishable": False,
+            "blocking_reasons": [f"机械必检未能执行：{type(exc).__name__}: {exc}"],
+            "technical": None, "business": None, "review": None,
+            "qa_error": f"{type(exc).__name__}: {exc}",
+        }
+    report["sources"] = {
+        "duration_basis": DURATION_BASIS_AFTER_BEAT_SNAP,
+        "output_sections": "render_resolved_segments",
+        "subtitle_geometry": "render_layout_model",
+        "duration_measured_by": "ffprobe",
+    }
+    return report
+
+
+def draft_quality_report() -> dict:
+    """草稿模式**没有成片文件** ⇒ 机械必检无从谈起，如实记 ``NOT_EVALUATED``。
+
+    不记 ``null`` —— ``null`` 在契约语义里是"这条路**还没跑过**"，
+    而这里是"这条路**不走**文件质检"（草稿是工程文件，不是成片）。
+    两者不同，混起来会让"没跑过"被读成"跑了没问题"。
+    """
+    return {
+        "status": quality_gate.NOT_EVALUATED, "code": None, "ok": False,
+        "publishable": False,
+        "blocking_reasons": ["草稿模式未产出成片文件，无文件可机械必检"],
+        "technical": None, "business": None, "review": None,
+        "not_applicable": "draft_mode_has_no_media_file",
+    }
+
+
 # ------------------------------------------------------------------ 编排
 def render(
     db, plan: EditPlan, *, mode: str = "ffmpeg", dry_run: bool = False,
@@ -739,7 +829,9 @@ def render(
                           for i, s in enumerate(resolved)],
                 subtitles=[{"start": s["start_ms"] / 1000.0, "end": s["end_ms"] / 1000.0,
                             "text": s["text"]} for s in subs],
-                plan_id=plan.id)
+                plan_id=plan.id,
+                # T24：草稿没有成片文件 ⇒ 如实记 NOT_EVALUATED（不记 null）
+                quality_report=draft_quality_report())
             db.add(vo)
             db.commit()
             db.refresh(vo)
@@ -795,6 +887,10 @@ def render(
         "ffmpeg": str(config.FFMPEG_BIN),
     }
 
+    # ---- T24：渲染后**机械必检**，结论落 video_outs.quality_report ----
+    qa = run_qa(db, doc=doc, resolved=resolved, layout=layout,
+                out_path=out_path, durations_ms=durs)
+
     vo = VideoOut(
         template_id=None,
         asset_ids=[s["asset_id"] for s in resolved if s["asset_id"]],
@@ -806,6 +902,7 @@ def render(
                     "text": s["text"]} for s in subs],
         plan_id=plan.id,
         render_command=render_command,
+        quality_report=qa,
     )
     db.add(vo)
     db.commit()
@@ -814,26 +911,30 @@ def render(
     return {"ok": True, "dry_run": False, "mode": "ffmpeg",
             "video_out_id": vo.id, "plan_id": plan.id, "path": str(out_path),
             "duration": round(sum(durs) / 1000.0, 3),
-            "render_command": render_command, "resolved": resolved_doc}
+            "render_command": render_command, "qa": qa, "resolved": resolved_doc}
 
 
 __all__ = [
     "BGM_DUCK_VOLUME_DB",
     "BGM_VOLUME_DB",
     "DEFAULT_BEAT_TOLERANCE_MS",
+    "DURATION_BASIS_AFTER_BEAT_SNAP",
     "MIN_SEGMENT_MS",
     "RenderError",
     "absolute_speech",
     "build_draft_input",
     "build_ffmpeg_steps",
+    "build_qa_spec",
     "build_subtitles",
     "command_summary",
+    "draft_quality_report",
     "layout_subtitles",
     "plan_digest",
     "plan_hash",
     "render",
     "resolve_bgm",
     "resolve_segments",
+    "run_qa",
     "segments_echo",
     "snap_to_beats",
 ]

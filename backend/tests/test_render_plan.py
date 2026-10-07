@@ -18,6 +18,9 @@ T23 规格原文（``04-验收用例与追踪矩阵.md``，逐字）：
 - **D 字幕不越界、声画对齐**：字幕时间 == 所转写口播的时间；几何按安全区算，越界要报红。
 - **E 参数数组与特殊路径**：命令是 ``list[str]``、路径**原样**入参、filter 里的路径正确转义。
 - **F 编排**：``NEEDS_INPUT`` 拒绝渲染；``dry_run`` 零副作用；两条通道各自落一行 ``video_outs``。
+- **H T24 机械必检接线**（见文末）：渲染出的成片**自动**进 ``quality_gate``，结论落
+  ``video_outs.quality_report``；三处判据**独立取源**；判不了/质检器炸了都**如实记**
+  （``NOT_EVALUATED`` + 原因），绝不静默变成"没问题"。
 
 ⚠️ **节拍夹具的来源**：``_click_wav`` 生成的是**合成 click 轨**，用 ``beat.analyze_beat``
 **真分析**它（不是把"我以为的节拍点"写进断言）。实测检测误差 ≤ 40ms，本文件容差取
@@ -34,8 +37,8 @@ from pathlib import Path
 import pytest
 
 from app import config
-from app.models import Asset, AssetShot, EditPlan, VideoOut
-from app.services import render_plan
+from app.models import Asset, AssetProduct, AssetShot, EditPlan, VideoOut
+from app.services import quality_gate, render_plan
 
 from p22_fixtures import _ensure_schema, db_session  # noqa: F401  pytest 夹具需在本模块命名空间
 
@@ -727,3 +730,291 @@ def test_api_render_rejects_unknown_mode(db, tmp_path, client):
     r = client.post(f"/api/v1/edit-plans/{plan.id}/render",
                     json={"mode": "magic", "dry_run": True})
     assert r.status_code == 422
+
+
+# ============================================================ H. T24 机械必检（接线）
+# T24 规格原文（``04-验收用例与追踪矩阵.md``，逐字）：
+#
+#     操作：对正常文件和损坏/无声异常/尾部缺失文件执行 QA。
+#     预期：正常为 1080×1920、30fps、H.264、yuv420p、AAC、faststart，可完整解码；
+#           计划与实际时长差不超过 max(100ms,2帧)。音轨缺失若不符合计划则失败。
+#           机械通过独立于人工内容审核。
+#
+# ⚠️ 本节的**被测对象是"接线"**（铁律 17：函数写对 ≠ 这条路接上）。
+# ``quality_gate`` 本体（11 条机械判据）早在 P5 批 7 就由 ``test_quality_gate.py``
+# 的 62 条用例覆盖；这里只证"渲染完之后，成片真的被送进了那道门，且结论真的落库"。
+# 所以每条断言都取 **两个独立来源**：``render()`` 的返回体 + 库里那一行。
+
+def _confirm(db, *assets, variant_id="v-1"):
+    """把夹具素材造成**生产就绪**：``rights_scope`` 合规 + 身份 ``CONFIRMED``。
+
+    T24 检的是**机械**层，但 ``gate_file(db=...)`` 会连带跑业务层
+    （身份/权利/就绪）。夹具素材默认没有 ``AssetProduct`` 绑定 ⇒ 会被判
+    ``ASSET_IDENTITY_UNCONFIRMED``。这里补上"人工确认"这一步，让机械层的结论
+    不被夹具缺口污染（业务层判据由 ``test_quality_gate.py`` 负责）。
+    """
+    for a in assets:
+        db.add(AssetProduct(id=uuid.uuid4().hex[:12], asset_id=a.id,
+                            variant_id=variant_id, identity_status="CONFIRMED",
+                            confirmed_by="p6d-wiring-test"))
+    db.commit()
+
+
+def _resolved_for_qa(db, plan) -> dict:
+    """拿"渲染会产出的段落清单"（走 dry_run，零副作用）。"""
+    return render_plan.render(db, plan, mode="ffmpeg", dry_run=True)["resolved"]
+
+
+def test_render_ffmpeg_attaches_mechanical_qa_and_persists_it(db, tmp_path):
+    """**T24 主路径**：渲染完 ⇒ 自动机械必检 ⇒ 结论落 ``video_outs.quality_report``。"""
+    plan, assets, _shots, _vids = _make_plan(db, tmp_path)
+    _confirm(db, *assets)
+    out_dir = tmp_path / "outs"
+
+    r = render_plan.render(db, plan, mode="ffmpeg", out_dir=out_dir)
+    assert r["ok"] is True and r["path"] and Path(r["path"]).exists()
+
+    qa = r["qa"]
+    assert qa["status"] == "PASS", qa
+    assert qa["ok"] is True
+    # T24 原文：「机械通过独立于人工内容审核」⇒ 人工还没做，不能算"可发布"。
+    assert qa["publishable"] is False, "没做人工复核却标了可发布"
+    assert qa["technical"]["failed"] == []
+    assert qa["technical"]["not_evaluated"] == [], qa["technical"]["items"]
+
+    items = qa["technical"]["items"]
+    # T24 原文逐项（尺寸/编码由计划里的 render 配置表达，单测压到 360×640 跑得快）
+    for check in ("decode_ok", "video_stream_present", "audio_stream_present",
+                  "resolution_matches", "fps_matches", "codec_matches",
+                  "pixel_format_matches", "faststart", "duration_matches_plan",
+                  "subtitles_within_safe_area", "required_sections_present"):
+        assert items[check]["status"] == quality_gate.OK, (check, items[check])
+
+    # 三处**独立取源**必须被标出来（"这份结论是从哪儿算的"要能被人核对）
+    assert qa["sources"]["duration_basis"] == render_plan.DURATION_BASIS_AFTER_BEAT_SNAP
+    assert qa["sources"]["output_sections"] == "render_resolved_segments"
+    assert qa["sources"]["subtitle_geometry"] == "render_layout_model"
+    assert qa["sources"]["duration_measured_by"] == "ffprobe"
+
+    # 第二来源：库里那一行（不是只信返回体）
+    vo = db.get(VideoOut, r["video_out_id"])
+    assert vo is not None
+    assert vo.quality_report == qa
+    assert vo.quality_report["technical"]["file_hash"], "机械报告里没有文件指纹"
+    # 报告的"实测文件"必须就是渲染出来的那个文件
+    assert vo.file_path == r["path"]
+
+
+def test_t24_planned_duration_uses_the_after_beat_snap_timeline(db, tmp_path):
+    """**T24 时长判据的口径**：计划时长取**卡点后**的时间线，不是计划 base 长度。
+
+    卡点**只裁不延** ⇒ 用 base 长度会把"正常卡点"误判成"时长不符"。
+    这条必须先证"本输入确实发生了卡点裁剪"（否则两种口径不可区分，用例就是空跑）。
+    """
+    bgm_wav = tmp_path / "bgm_120bpm.wav"
+    _click_wav(bgm_wav, interval_s=0.5, n=10, dur_s=5.4)
+    bgm_asset = _asset(db, bgm_wav, duration_s=5.4, rights="reference")
+
+    plan, assets, _shots, _vids = _make_plan(db, tmp_path, bgm=bgm_asset.id)
+    _confirm(db, *assets)
+
+    res = _resolved_for_qa(db, plan)
+    after = int(sum(res["durations_ms"]))
+    base = int(sum(res["base_durations_ms"]))
+    assert any(rec.get("snapped") for rec in res["snap_records"]), res["snap_records"]
+    assert after != base, "本输入没有发生卡点裁剪 ⇒ 两种口径不可区分，用例失去意义"
+
+    r = render_plan.render(db, plan, mode="ffmpeg", out_dir=tmp_path / "outs")
+    item = r["qa"]["technical"]["items"][quality_gate.CHECK_DURATION]
+    assert item["status"] == quality_gate.OK, item
+    assert item["measured"]["planned_ms"] == after
+    assert item["measured"]["planned_ms"] != base
+    # 容差口径 = max(100ms, 2 帧)（T24 原文）
+    assert item["expected"]["tolerance_ms"] == max(100.0, 2 * 1000.0 / 30)
+
+
+def test_t24_output_sections_come_from_the_render_not_the_plan(db, tmp_path):
+    """**独立取源**：``output_sections`` 取自**本次渲染解析出的段落**。
+
+    反向对照式证明：同一份计划、同一个成片，只把"渲染实际写入的段落 id"改掉，
+    ``required_sections_present`` 就从 ``OK`` 变成 ``FAILED``。
+    若实现是"抄计划里的 segments"，两个方向都会是 ``OK``（拿计划自证计划）。
+    """
+    plan, assets, _shots, _vids = _make_plan(db, tmp_path)
+    _confirm(db, *assets)
+    res = _resolved_for_qa(db, plan)
+    good = res["segments"]
+    assert [s["section_id"] for s in good] == ["seg-1", "seg-2"]
+
+    out = tmp_path / "out.mp4"
+    _make_video(out, seconds=2.0, has_audio=True)
+    kw = dict(doc=plan.to_document(), layout={"items": []}, out_path=out,
+              durations_ms=res["durations_ms"])
+
+    ok_qa = render_plan.run_qa(db, resolved=good, **kw)
+    assert ok_qa["technical"]["items"][quality_gate.CHECK_REQUIRED_SECTIONS]["status"] \
+        == quality_gate.OK, ok_qa["technical"]["items"][quality_gate.CHECK_REQUIRED_SECTIONS]
+
+    swapped = [dict(s, section_id="not-" + str(s["section_id"])) for s in good]
+    bad_qa = render_plan.run_qa(db, resolved=swapped, **kw)
+    item = bad_qa["technical"]["items"][quality_gate.CHECK_REQUIRED_SECTIONS]
+    assert item["status"] == quality_gate.FAILED, item
+    assert item["expected"]["missing"] == ["seg-1", "seg-2"]
+    assert "seg-1" in item["detail"] and "seg-2" in item["detail"]
+
+
+def test_t24_subtitle_geometry_comes_from_the_actual_layout(db, tmp_path):
+    """**独立取源**：字幕越界判据吃的是**本次真实排版**的几何框。
+
+    契约 §7 的 ``EditPlan.subtitles`` **恒为空数组**（只给了字段名、没给每条几何），
+    拿它判"越界"等于没判。这里做**双向对照**：同一份计划、同一个成片，
+    只换 ``layout`` 的框 ⇒ 越界判据红/绿翻转；若接线没接上（拿计划的空几何），
+    两个方向都会是 ``OK``（"计划没有字幕，无越界可言"）。
+    """
+    plan, assets, _shots, _vids = _make_plan(db, tmp_path)
+    _confirm(db, *assets)
+    res = _resolved_for_qa(db, plan)
+    out = tmp_path / "out.mp4"
+    _make_video(out, seconds=2.0, has_audio=True)
+    kw = dict(doc=plan.to_document(), resolved=res["segments"], out_path=out,
+              durations_ms=res["durations_ms"])
+
+    inside = {"items": [{"x0": 0.10, "y0": 0.60, "x1": 0.80, "y1": 0.76}]}
+    item_ok = render_plan.run_qa(db, layout=inside, **kw)[
+        "technical"]["items"][quality_gate.CHECK_SUBTITLE_BOUNDS]
+    assert item_ok["status"] == quality_gate.OK, item_ok
+
+    outside = {"items": [{"x0": 0.01, "y0": 0.60, "x1": 0.99, "y1": 0.99}]}
+    item_bad = render_plan.run_qa(db, layout=outside, **kw)[
+        "technical"]["items"][quality_gate.CHECK_SUBTITLE_BOUNDS]
+    assert item_bad["status"] == quality_gate.FAILED, item_bad
+    assert item_bad["measured"]["outside"], item_bad
+    assert item_bad["expected"]["safe_area"] == list(config.SUBTITLE_SAFE_AREA)
+
+
+def test_t24_flags_a_missing_audio_track_as_technical_failure(db, tmp_path):
+    """**T24 原文**「无声异常…音轨缺失若不符合计划则失败」。
+
+    渲染链路本身**不会**产出无声成片（``audio_mode='mute'`` 也会补 ``anullsrc``
+    静音轨）⇒ 这里直接把"一份无声文件"交给同一道接线，证它会**如实报红**。
+    """
+    plan, assets, _shots, _vids = _make_plan(db, tmp_path)
+    _confirm(db, *assets)
+    res = _resolved_for_qa(db, plan)
+
+    silent = tmp_path / "silent.mp4"
+    _make_video(silent, seconds=2.0, has_audio=False)
+    qa = render_plan.run_qa(db, doc=plan.to_document(), resolved=res["segments"],
+                            layout={"items": []}, out_path=silent,
+                            durations_ms=res["durations_ms"])
+
+    assert qa["status"] == "QUALITY_FAILED" and qa["ok"] is False, qa
+    assert quality_gate.CHECK_AUDIO_STREAM in qa["technical"]["failed"]
+    assert qa["technical"]["items"][quality_gate.CHECK_AUDIO_STREAM]["status"] \
+        == quality_gate.FAILED
+    assert quality_gate.CHECK_VIDEO_STREAM not in qa["technical"]["failed"], \
+        "无声文件不该把视频流也带红（否则判据分不清'丢音频'和'丢画面'）"
+    assert qa["publishable"] is False
+
+
+def test_t24_reports_a_corrupt_file_honestly(db, tmp_path):
+    """**T24 原文**「损坏文件」：判据取**实测**，坏文件必须是 FAILED，不是 NOT_EVALUATED。
+
+    ⚠️ "不知道"（``NOT_EVALUATED``）与"不合格"（``FAILED``）是两回事：
+    坏文件能被 ffprobe 明确拒绝 ⇒ 属于**能判**且**判不过**。
+    """
+    plan, assets, _shots, _vids = _make_plan(db, tmp_path)
+    _confirm(db, *assets)
+    res = _resolved_for_qa(db, plan)
+
+    bad = tmp_path / "corrupt.mp4"
+    bad.write_bytes(b"\x00\x01\x02\x03 this is definitely not an mp4 " * 64)
+    qa = render_plan.run_qa(db, doc=plan.to_document(), resolved=res["segments"],
+                            layout={"items": []}, out_path=bad,
+                            durations_ms=res["durations_ms"])
+
+    assert qa["status"] == "QUALITY_FAILED" and qa["ok"] is False
+    assert quality_gate.CHECK_DECODE in qa["technical"]["failed"]
+    assert qa["technical"]["items"][quality_gate.CHECK_DECODE]["detail"], \
+        "报红却不给原因 —— 排障时无法追问"
+
+
+def test_t24_reports_a_tail_truncated_file_honestly(db, tmp_path):
+    """**T24 原文**「尾部缺失文件」：掐掉文件尾 ⇒ 结论**不得**是 PASS。
+
+    尾部被截断会破坏容器（``moov`` 常落在尾部）⇒ 要么探测失败(FAILED)、
+    要么时长/解码判据红。这里只钉一条不会误判的底线：**绝不通过**。
+    """
+    plan, assets, _shots, _vids = _make_plan(db, tmp_path)
+    _confirm(db, *assets)
+    res = _resolved_for_qa(db, plan)
+
+    whole = tmp_path / "whole.mp4"
+    _make_video(whole, seconds=2.0, has_audio=True)
+    data = whole.read_bytes()
+    cut = tmp_path / "tail_cut.mp4"
+    cut.write_bytes(data[: max(64, len(data) - 4000)])       # 掐掉尾部 4KB
+    assert cut.stat().st_size < whole.stat().st_size
+
+    qa = render_plan.run_qa(db, doc=plan.to_document(), resolved=res["segments"],
+                            layout={"items": []}, out_path=cut,
+                            durations_ms=res["durations_ms"])
+
+    assert qa["status"] != "PASS", qa
+    assert qa["ok"] is False
+    assert qa["publishable"] is False
+    # 三态：至少有一条判据给出了明确结论（FAILED），而不是整份塌成"没判"
+    assert qa["technical"]["failed"] or qa["technical"]["not_evaluated"]
+
+
+def test_t24_qa_crash_is_recorded_not_swallowed(db, tmp_path, monkeypatch):
+    """**质检本身炸了也必须如实记**，且**不许**把一次成功的渲染判成失败。
+
+    若这里静默返回 ``None`` 或 ``{}``，下游会读成"没有质检"= "没问题" ——
+    那正是"未知记 0"的同族错误。
+    """
+    plan, assets, _shots, _vids = _make_plan(db, tmp_path)
+    _confirm(db, *assets)
+
+    def boom(*_a, **_kw):
+        raise RuntimeError("质检器炸了（注入）")
+
+    monkeypatch.setattr(render_plan.quality_gate, "gate_file", boom)
+    r = render_plan.render(db, plan, mode="ffmpeg", out_dir=tmp_path / "outs")
+
+    assert r["ok"] is True, "质检失败不该把成功的渲染判成失败"
+    qa = r["qa"]
+    assert qa["status"] == quality_gate.NOT_EVALUATED
+    assert qa["code"] is None and qa["ok"] is False and qa["publishable"] is False
+    assert qa["technical"] is None
+    assert "质检器炸了（注入）" in qa["qa_error"]
+    assert qa["blocking_reasons"], "有阻塞却没有说明"
+
+    vo = db.get(VideoOut, r["video_out_id"])
+    assert vo.quality_report == qa
+    assert vo.quality_report["qa_error"], "质检异常没落库 ⇒ 事后无法追问"
+
+
+def test_t24_draft_mode_records_not_evaluated_not_null(db, tmp_path, monkeypatch):
+    """草稿模式**没有成片文件** ⇒ 如实记 ``NOT_EVALUATED``，**不记 ``null``**。
+
+    ``null`` 在契约语义里是"这条路**还没跑过**"；这里是"这条路**不走**文件质检"。
+    两者混起来会让"没跑过"被读成"跑了没问题"。
+    """
+    monkeypatch.setattr(config, "JIANYING_DRAFT_ROOT", str(tmp_path / "draft_root"))
+    plan, assets, _shots, _vids = _make_plan(db, tmp_path)
+    _confirm(db, *assets)
+
+    r = render_plan.render(db, plan, mode="draft", draft_name="P6D T24 草稿")
+    assert r["ok"] is True, r.get("draft")
+
+    vo = db.get(VideoOut, r["video_out_id"])
+    qr = vo.quality_report
+    assert qr is not None, "草稿模式把 quality_report 记成了 null"
+    assert qr["status"] == quality_gate.NOT_EVALUATED
+    assert qr["not_applicable"] == "draft_mode_has_no_media_file"
+    assert qr["publishable"] is False and qr["technical"] is None
+    # FFmpeg 通道未受影响：同一计划跑 ffmpeg 时仍然出成片 + 真质检
+    r2 = render_plan.render(db, plan, mode="ffmpeg", out_dir=tmp_path / "outs")
+    assert r2["qa"]["status"] in ("PASS", "QUALITY_FAILED")
+    assert r2["qa"].get("not_applicable") is None

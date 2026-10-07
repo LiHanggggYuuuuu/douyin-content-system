@@ -108,7 +108,19 @@ def test_backup_raises_when_tooling_missing(monkeypatch, tmp_path):
 
 
 def test_backup_raises_and_removes_partial_file_on_failure(monkeypatch, tmp_path):
+    real_run = pg_backup.subprocess.run
+
     def fake_run(cmd, **kwargs):
+        # ⚠️ 只拦截 pg_dump 那一次调用。``pg_backup.subprocess`` **就是全局 subprocess
+        # 模块**，所以 ``monkeypatch.setattr(..., "run", ...)`` 打的是**全局**的
+        # ``subprocess.run`` —— 进程内任何别的地方调它都会拿到这个假实现。
+        # 实测根因：失败分支里的 ``target.unlink()`` 会触发沙箱的 safe-delete 守卫，
+        # 而守卫**自己也要调 subprocess.run**（argv 形如 ``[node, guard.cjs, "check",
+        # "--target", path]``，**不含 ``--file``**）⇒ 被劫持后 ``cmd.index("--file")``
+        # 抛 ValueError，shim fail-closed 直接 ``SystemExit(1)``，把一个"产品行为正确"
+        # 的用例判成红。交回真实实现即可：这两条路互不相干。
+        if "--file" not in cmd:
+            return real_run(cmd, **kwargs)
         Path(cmd[cmd.index("--file") + 1]).write_bytes(b"partial")
         return type("R", (), {"returncode": 1, "stderr": "boom", "stdout": ""})()
 
@@ -117,6 +129,13 @@ def test_backup_raises_and_removes_partial_file_on_failure(monkeypatch, tmp_path
 
     with pytest.raises(RuntimeError):
         pg_backup.backup_postgres("postgresql+psycopg://u:p@h:5432/db", tmp_path)
+
+    # 用例名承诺的"移除半成品"必须**真的被断言到**，否则它只是在测"抛不抛异常"
+    # （把 ``target.unlink()`` 整行注释掉也照样绿 ⇒ 等于没测）。
+    # 判据取**文件系统事实**，不问函数"你删了没"；沙箱下可能是真删、也可能是移入
+    # 回收站 —— 两者都让原路径不再存在。
+    assert list(tmp_path.glob("dcc_pre_migration_*.dump")) == [], \
+        "失败后残留了半成品备份文件（本该被移除）"
 
 
 def test_backup_raises_on_empty_dump(monkeypatch, tmp_path):
