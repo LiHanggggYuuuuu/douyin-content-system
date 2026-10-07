@@ -44,7 +44,7 @@ from typing import Any, Sequence
 from .. import config
 from ..models import Asset, AssetShot, EditPlan, VideoOut
 from . import beat as beat_svc
-from . import draft_builder, quality_gate, subtitle
+from . import draft_builder, plan_freshness, quality_gate, subtitle
 
 #: 卡点容差：距边界多少毫秒内的节拍才值得为它裁剪。
 DEFAULT_BEAT_TOLERANCE_MS = 300
@@ -733,6 +733,11 @@ def render(
     ⚠️ **``dry_run=True`` 必须无副作用**：不落 ``video_outs``、不建草稿目录、
     不写临时文件 —— 只返回"将会怎么做"（解析结果、时长、字幕几何、命令摘要）。
     这条得靠"跑前跑后对比"来证，不能靠函数自称。
+
+    ⚠️ **T35 ``STALE_INPUT``**：计划批准后上游输入（事实/模板/素材文件/任务书/镜头池）
+    任一变 ⇒ ``RenderError("STALE_INPUT")``，**不沿用旧批准**（``err.changes`` 列明变了哪几项）。
+    唯一的例外是 ``dry_run=True`` —— 它**只报不拦**：把 ``freshness`` 报告放进返回值。
+    没有冻结快照的老计划 ``evaluated=False``（**没判**，不当作"通过"，也不拦）。
     """
     if mode not in ("ffmpeg", "draft"):
         raise RenderError("BAD_MODE", f"未知渲染模式：{mode}",
@@ -742,6 +747,21 @@ def render(
             "PLAN_NEEDS_INPUT",
             "该计划缺必需段（NEEDS_INPUT），按契约 §11 **不渲染**",
             "补齐缺失段落、重排计划后再渲染")
+
+    # ---- T35：计划批准后上游输入（事实/模板/素材文件/任务书/镜头池）是否已变 ----
+    # 「输入版本/hash 改变返回 STALE_INPUT，**不沿用旧批准**」—— 陈旧就在这里把住。
+    # ⚠️ ``dry_run`` **只报不拦**：dry_run 的全部意义是"先看看会怎么做"，
+    #    把"输入已变"作为**结论**交回去，比直接拒绝更有用（调用方据此决定要不要重排）。
+    #    ``check_plan_freshness`` 是纯读（读库列 + 读盘算 sha256），**不落盘、不改行**
+    #    ⇒ 不破坏上面那条"dry_run 零副作用"的硬保证。
+    freshness = plan_freshness.check_plan_freshness(db, plan, verify_files=True)
+    if freshness["stale"] and not dry_run:
+        err = RenderError("STALE_INPUT",
+                          plan_freshness.describe_changes(freshness["changes"]),
+                          plan_freshness.REMEDY)
+        # 把"变了哪几项"结构化带上（API 直接透出给界面，不用去解析那句话）
+        err.changes = freshness["changes"]
+        raise err
 
     doc = plan.to_document()
     render_cfg = dict(doc.get("render") or {})
@@ -808,7 +828,7 @@ def render(
                 {"step": s["step"], "argv": list(s["argv"]), "summary": s["summary"]}
                 for s in steps]
         return {"ok": True, "dry_run": True, "mode": mode, "video_out_id": None,
-                "plan_id": plan.id, "resolved": resolved_doc}
+                "plan_id": plan.id, "freshness": freshness, "resolved": resolved_doc}
 
     out_dir = Path(out_dir) if out_dir else (config.DATA_DIR / DEFAULT_OUT_DIRNAME)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -837,7 +857,7 @@ def render(
             db.refresh(vo)
         return {"ok": bool(result.get("ok")), "dry_run": False, "mode": "draft",
                 "video_out_id": vo.id if vo else None, "plan_id": plan.id,
-                "draft": result, "resolved": resolved_doc}
+                "draft": result, "freshness": freshness, "resolved": resolved_doc}
 
     # ---- mode == ffmpeg ----
     out_id = uuid.uuid4().hex[:10]
@@ -911,7 +931,8 @@ def render(
     return {"ok": True, "dry_run": False, "mode": "ffmpeg",
             "video_out_id": vo.id, "plan_id": plan.id, "path": str(out_path),
             "duration": round(sum(durs) / 1000.0, 3),
-            "render_command": render_command, "qa": qa, "resolved": resolved_doc}
+            "render_command": render_command, "qa": qa, "freshness": freshness,
+            "resolved": resolved_doc}
 
 
 __all__ = [

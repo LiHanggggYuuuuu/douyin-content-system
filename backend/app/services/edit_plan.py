@@ -34,7 +34,7 @@ from datetime import datetime
 from typing import Any, Sequence
 
 from ..models import Asset, AssetShot, ContentBrief, EditPlan
-from . import planning
+from . import plan_freshness, planning
 
 #: 契约 §7 的 ``render`` 缺省（与主 PRD §10「最终默认 1080×1920、30fps、H.264、
 #: yuv420p、AAC、faststart」对齐；AAC/faststart 由渲染端保证，这里只声明容器参数）。
@@ -210,6 +210,16 @@ def build_plan(
             # 业务键：跨版本稳定（每版任务书是独立一行）。冻在这里，
             # 好让后续批次（T35 ``STALE_INPUT``）能按它找到"同一份任务书的其他版本"。
             "brief_key": brief.brief_key,
+            # T35：把**当时照着排的上游输入**整份冻住（模板版本/事实版本/素材文件
+            # 内容 hash/任务书版本/镜头指纹）。⚠️ 素材文件冻的是 **sha256**，判定时
+            # 要**重新读盘算**再比 —— 只比库里那一列会漏掉"同名文件被覆盖"
+            # （T26 已经栽过一次）。
+            "frozen": plan_freshness.freeze_inputs(
+                db, segments=segments,
+                template_version_id=brief.template_version_id,
+                fact_version_ids=brief.fact_version_ids,
+                brief_key=brief.brief_key, brief_version=brief.version,
+                input_hash=sel.input_version),
         },
     }
 

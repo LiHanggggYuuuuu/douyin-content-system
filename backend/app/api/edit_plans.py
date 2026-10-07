@@ -26,6 +26,12 @@
    - 缺必需段的计划（``NEEDS_INPUT``）⇒ **拒绝渲染**（``409 PLAN_NEEDS_INPUT``）；
    - ``dry_run=true`` ⇒ 只回"将会怎么做"，**零副作用**。
    业务逻辑全在 ``services/render_plan.py``；本模块只做状态码映射。
+   - **T35**：计划批准后上游输入已变 ⇒ ``409 STALE_INPUT``（**不沿用旧批准**），
+     响应体里 ``changes`` 列明变了哪几项。
+
+4. ``GET /edit-plans/{id}/freshness`` —— **只读**（T35）。契约 §11 表尾「未列表的普通
+   详情/列表 GET 可按同规范补充，**不得新增隐式业务动作**」⇒ 允许：它**只回答一个问题**
+   （输入还新不新鲜），不重排、不改 status、不落库。判定全在 ``services/plan_freshness.py``。
 
 ⚠️ **入参口径的一处解释（写出来免得日后对不上账）**
 --------------------------------------------------
@@ -55,7 +61,7 @@ from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..models import ContentBrief
-from ..services import edit_plan, render_plan
+from ..services import edit_plan, plan_freshness, render_plan
 
 router = APIRouter(prefix="/api/v1", tags=["edit-plans"])
 
@@ -69,15 +75,21 @@ _ERROR_STATUS = {
     "PLAN_NEEDS_INPUT": 409,
     # 素材文件缺失：同样是"当前状态不允许"，不是请求写错 ⇒ 409
     "ASSET_FILE_MISSING": 409,
+    # T35：计划批准后输入已变 ⇒ 状态冲突（计划本身合法，只是**不能再按旧批准渲染**）⇒ 409
+    "STALE_INPUT": 409,
     "FFMPEG_FAILED": 500,
     "OUTPUT_MISSING": 500,
     # 其余（BRIEF_HAS_NO_SHOT_LIST / BAD_MODE）走默认 400：那是"请求本身不对"。
 }
 
 
-def _fail(code: str, message: str, hint: str = "") -> HTTPException:
-    return HTTPException(_ERROR_STATUS.get(code, 400),
-                         detail={"code": code, "message": message, "hint": hint})
+def _fail(code: str, message: str, hint: str = "",
+          extra: dict | None = None) -> HTTPException:
+    detail: dict = {"code": code, "message": message, "hint": hint}
+    # T35：``STALE_INPUT`` 这类错误自带结构化明细（变了哪几项），原样透出给界面
+    if extra:
+        detail.update(extra)
+    return HTTPException(_ERROR_STATUS.get(code, 400), detail=detail)
 
 
 class PlanCreate(BaseModel):
@@ -160,6 +172,38 @@ def get_edit_plan(plan_id: str, db: Session = Depends(get_db)):
     }}
 
 
+@router.get("/edit-plans/{plan_id}/freshness")
+def get_plan_freshness(plan_id: str, verify_files: bool = True,
+                       db: Session = Depends(get_db)):
+    """**只读**回答：这份计划冻结的输入，现在还是不是那些输入？（T35）
+
+    判决对象是计划当时**冻结下来**的上游输入（事实/模板/素材文件/任务书/镜头池），
+    与"此刻的真相"之间的差异。**只读**：不重排、不改 status、不落库（同 GET 详情约定）。
+
+    ⚠️ **三态，别把"没判"读成"通过"**：
+
+    * ``evaluated=false`` —— 该计划没有冻结快照（本批之前建的），**没有做判定**；
+    * ``evaluated=true, stale=false`` —— 判过，输入没变；
+    * ``evaluated=true, stale=true`` —— 判过，输入变了（``changes`` 逐项列明）。
+
+    ``verify_files=false`` ⇒ **不读盘**（只比库列 + 文件存在性），供列表类只读展示；
+    默认 ``true`` ⇒ 逐个素材**重新算 sha256**（同名文件被覆盖也能发现）。
+    """
+    plan = edit_plan.get_plan(db, plan_id)
+    if plan is None:
+        raise _fail("PLAN_NOT_FOUND", f"计划不存在：{plan_id}", "先 GET /api/v1/edit-plans 列表")
+    report = plan_freshness.check_plan_freshness(db, plan, verify_files=verify_files)
+    return {"ok": True, "data": {
+        "plan_id": plan.id,
+        "evaluated": report["evaluated"], "stale": report["stale"],
+        "verify_files": report["verify_files"], "checked": report["checked"],
+        "changes": report["changes"], "remedy": report.get("remedy"),
+        "reason": report.get("reason"), "digest": report.get("digest"),
+        # ⚠️ 与 GET 详情一样，显式声明"没有副作用"
+        "side_effects": None,
+    }}
+
+
 class RenderRequest(BaseModel):
     """``POST /edit-plans/{plan_id}/render`` 的入参（T23）。
 
@@ -191,5 +235,8 @@ def render_edit_plan(plan_id: str, payload: RenderRequest | None = None,
             draft_name=payload.draft_name)
     except render_plan.RenderError as exc:
         db.rollback()
-        raise _fail(exc.code, exc.message, exc.hint)
+        # T35：STALE_INPUT 自带"变了哪几项"，透出给界面（其余码没有这个属性）
+        changes = getattr(exc, "changes", None)
+        raise _fail(exc.code, exc.message, exc.hint,
+                    {"changes": changes} if changes else None)
     return {"ok": bool(result.get("ok")), "data": result}
