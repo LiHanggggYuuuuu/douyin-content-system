@@ -72,6 +72,9 @@ NON_LEGACY_TABLES = (
     # P6.1 统一剪辑计划（纯新增表；无新列落在既有表上，
     # 唯一例外是 video_outs.plan_id —— 它记在 LEGACY_MISSING_COLUMNS 里）
     "edit_plans",
+    # P6.4 发布记录（纯新增表，外键指向 video_outs；无新列落在既有表上，
+    # 唯一例外是 metrics.publication_id —— 它记在 LEGACY_MISSING_COLUMNS 里）
+    "publications",
 )
 
 # 兼容旧名（P1 时期的调用点）
@@ -109,6 +112,10 @@ LEGACY_MISSING_COLUMNS = {
         "render_command",
     ),
     "viral_videos": ("local_path",),
+    # ⚠️ P6.4：``metrics.publication_id`` 同属"掩盖分支"陷阱 —— 遗留指标当时只有
+    #    作品 id 这个归属，留 NULL 才是历史事实。不真的从遗留库删掉，
+    #    迁移里的 add_column 分支就永远跑不到，而用例照样全绿。
+    "metrics": ("publication_id",),
 }
 
 LEGACY_TABLES = (
@@ -144,7 +151,9 @@ def build_legacy_db(db_path: Path, *, with_rows: bool = True) -> None:
                     "ix_content_briefs_brief_key", "ix_content_briefs_status",
                     "ix_content_brief_shot_states_brief_id",
                     # P6.1：索引指向 plan_id，必须先于 DROP COLUMN
-                    "ix_video_outs_plan_id"):
+                    "ix_video_outs_plan_id",
+                    # P6.4：同理，索引指向 metrics.publication_id
+                    "ix_metrics_publication_id"):
             conn.exec_driver_sql(f'DROP INDEX IF EXISTS "{idx}"')
         for table, cols in LEGACY_MISSING_COLUMNS.items():
             for col in cols:

@@ -324,6 +324,17 @@ class ReviewRejection:
                 "label": REVIEW_LABELS.get(self.item, self.item),
                 "targets": list(self.targets)}
 
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> "ReviewRejection":
+        """从库里克回来的那一条重建（只读**决定类**字段，不读 ``label``/``targets``）。"""
+        return cls(
+            item=payload.get("item", "") or "",
+            shot_id=payload.get("shot_id"),
+            asset_id=payload.get("asset_id"),
+            fact_version_id=payload.get("fact_version_id"),
+            note=payload.get("note", "") or "",
+        )
+
 
 @dataclass(frozen=True)
 class ReviewReport:
@@ -360,6 +371,28 @@ class ReviewReport:
                 "rejections": [r.as_dict() for r in self.rejections],
                 "labels": {k: REVIEW_LABELS.get(k, k) for k in self.checks},
                 "sources": {k: REVIEW_SOURCES.get(k, "") for k in self.checks}}
+
+    @classmethod
+    def from_stored(cls, payload: dict[str, Any] | None) -> "ReviewReport | None":
+        """从库里存回来的 ``video_outs.review_report`` 重建；``None`` / 空 ⇒ ``None``。
+
+        ⚠️ 只读**决定类**字段（``decision`` / ``checks`` / ``reason`` / ``reviewer`` /
+        ``rejections``）。``as_dict`` 里那几个（``approved`` / ``failed_items`` /
+        ``labels`` / ``sources`` / 每条 ``rejection`` 的 ``label``、``targets``）
+        是**算出来的**，重建时不读 —— 读了就等于拿旧结论顶替本次判定，
+        正是 ``publishable_from_stored`` 注释里说的"复核白做"。
+        """
+        if not payload:
+            return None
+        return cls(
+            decision=payload.get("decision", "") or "",
+            checks=dict(payload.get("checks") or {}),
+            reason=payload.get("reason", "") or "",
+            reviewer=payload.get("reviewer", "") or "",
+            unreviewed=tuple(payload.get("unreviewed") or ()),
+            rejections=tuple(ReviewRejection.from_dict(r)
+                             for r in (payload.get("rejections") or ())),
+        )
 
 
 @dataclass(frozen=True)
@@ -1147,6 +1180,15 @@ def _sha256(path: str | Path) -> str | None:
         return None
 
 
+def file_hash_of(path: str | Path) -> str | None:
+    """成片文件的 sha256 —— **发布绑定**键（读取失败返回 ``None``）。
+
+    与 ``_sha256`` 同一实现；这里只是给一个公开名，让 ``services/publication.py``
+    不必去够下划线函数 —— 发布绑定键全工程**只有一处实现**，两处迟早对不上。
+    """
+    return _sha256(path)
+
+
 def _parse_fps(rate: str | None) -> float:
     if not rate or rate in ("0/0", "N/A"):
         return 0.0
@@ -1189,5 +1231,5 @@ __all__ = [
     "plan_duration_ms", "spec_from_plan",
     "probe_media", "decode_ok", "faststart_ready",
     "check_technical", "check_business", "build_review", "evaluate", "gate_file",
-    "report_to_json", "publishable_from_stored",
+    "report_to_json", "publishable_from_stored", "file_hash_of",
 ]

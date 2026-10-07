@@ -200,6 +200,15 @@ class Metrics(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     video_out_id: Mapped[int] = mapped_column(ForeignKey("video_outs.id"), index=True)
+    #: P6.4（T26）：这条指标属于**哪一次发布**。主 PRD §10 C-03 原文「同文件多次发布是
+    #: 不同 Publication」+ T26 预期「指标**不混在作品 ID 上**」⇒ 指标必须能落到发布上。
+    #: ⚠️ **可空、不回填**：P6.4 之前录入的指标当时只有作品 id 这个归属，留 NULL 是历史事实；
+    #:    拿"现在这条作品发过哪几次"去反推旧指标的发布，等于替历史编观测。
+    #: ⚠️ 不加外键：SQLite 的 ``ALTER TABLE ADD COLUMN`` 不支持带外键，加了在隔离库上会静默丢。
+    #:    与 ``video_outs.plan_id`` 同一约定。
+    publication_id: Mapped[str | None] = mapped_column(
+        String(36), nullable=True, index=True
+    )
     play: Mapped[int] = mapped_column(Integer, default=0)
     like: Mapped[int] = mapped_column(Integer, default=0)
     comment: Mapped[int] = mapped_column(Integer, default=0)
@@ -210,6 +219,69 @@ class Metrics(Base):
     source: Mapped[str] = mapped_column(String(32), default="CSV导入")
     fetch_time: Mapped[datetime] = mapped_column(DateTime, default=func.now())
     is_invested: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+# ---------------------------------------------------------------- 发布记录（Publication）
+class Publication(Base):
+    """发布记录（Publication）—— 契约 §3 ``publications``；主 PRD §10 C-03；验收 T26。
+
+    主 PRD §10 C-03 原文：
+
+        「剪映精修后须把最终文件**重新导入为新版本并重新质检**，**发布记录指向最终
+          文件 hash**；**不能用精修前的时间轴假装实际发布版本**。平台视频ID/链接、
+          账号、发布时间、挂载商品和实际售价形成 **Publication**；
+          **同文件多次发布是不同 Publication**。」
+
+    两条由原文直接推出的设计：
+
+    1. **`file_hash` 是发布绑定的锚**。`render_id` 指向的成片在精修后会被换掉文件；
+       所以"发布记录指向的是哪一版文件"必须由这一列**固化**下来，不能靠"现在去读
+       `video_outs.file_path` 再算" —— 那算出来的是**今天**的哈希，不是发布当时的。
+    2. **唯一键不是 (文件, 账号)**，而是契约 §3 明写的
+       ``unique(platform, account_id, platform_video_id)``。因为原文说"**同文件**多次
+       发布是**不同** Publication" —— 按文件去重恰好会把"同一文件发到两个账号"
+       折成一条，而那两个账号的指标本来就不能合并。
+    """
+    __tablename__ = "publications"
+
+    #: ``publication_id``。契约 §3 的 ``id``。
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    #: 契约 §3 ``render_id``。⚠️ ``render_versions`` 尚未建（见 P5 批 7 / P6.1 迁移头
+    #: 的映射说明），当前渲染实体是 ``video_outs`` ⇒ 这里指向 ``video_outs.id``。
+    #: 建外键：发布记录与成片**同属核心域**，指向不存在的成片应被数据库拒绝。
+    render_id: Mapped[int] = mapped_column(ForeignKey("video_outs.id"), index=True)
+    #: 发布**绑定**的最终文件 sha256（契约 §3 ``render_versions.file_hash`` 的发布绑定键）。
+    file_hash: Mapped[str] = mapped_column(String(64), index=True)
+    platform: Mapped[str] = mapped_column(String(64))
+    #: 平台账号标识（本次新引入的实体概念；账号表尚不存在 ⇒ 只存字符串，不建外键）。
+    account_id: Mapped[str] = mapped_column(String(64), index=True)
+    platform_video_id: Mapped[str] = mapped_column(String(128))
+    url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    title: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    #: 契约 §3 ``product_mapping`` / ``price_context``：挂载商品与实际售价（T26 只存，
+    #: 不参与本批判定；数据分析属 P7+）。
+    product_mapping: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    price_context: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    #: 契约 §2 流量口径四值。默认 ``organic`` 是**保守**取值：没声明投放就先当自然流量，
+    #: 但下游按 traffic_type 分组时能看见它是"未声明"还是"已声明为自然"。
+    traffic_type: Mapped[str] = mapped_column(
+        String(16), default="organic", server_default="organic")
+    status: Mapped[str] = mapped_column(
+        String(16), default="PUBLISHED", server_default="PUBLISHED")
+    created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("platform", "account_id", "platform_video_id",
+                         name="uq_publications_platform_account_video"),
+        CheckConstraint("status IN ('PUBLISHED','REMOVED')",
+                        name="ck_publications_status"),
+        CheckConstraint("traffic_type IN ('organic','paid','mixed','unknown')",
+                        name="ck_publications_traffic_type"),
+        CheckConstraint("length(file_hash) = 64", name="ck_publications_file_hash_len"),
+        Index("ix_publications_render_file", "render_id", "file_hash"),
+    )
 
 
 # ---------------------------------------------------------------- 归因 / 知识 / 参数

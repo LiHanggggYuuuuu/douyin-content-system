@@ -340,19 +340,62 @@ export function transcribeAsset(assetId: number): Promise<{
 }
 
 // ---------------- 环节④⑤⑥数据回流 + 归因 + 知识 ----------------
-export function markPublished(videoOutId: number, platform: string, title: string, link: string): Promise<{
-  ok: boolean; data: { id: number; status: string; platform: string; title: string; link: string };
+// P6.7（T26）：发布不再是"给成片打个状态"。"平台视频ID/链接、账号、发布时间…形成
+// Publication"，且「同文件多次发布是不同 Publication」⇒ 账号与平台视频ID 是**必填**，
+// 后端缺一即 400 INVALID_FIELD；返回值里带 ``publication_id``（两次发布各一条）。
+export interface PublicationRow {
+  publication_id: string;
+  render_id: number;
+  file_hash: string;
+  platform: string;
+  account_id: string;
+  platform_video_id: string;
+  url: string | null;
+  title: string | null;
+  published_at: string | null;
+  product_mapping: Record<string, unknown> | null;
+  price_context: Record<string, unknown> | null;
+  traffic_type: string;
+  status: string;
+  created_by: string | null;
+}
+
+export function markPublished(
+  videoOutId: number,
+  platform: string,
+  title: string,
+  link: string,
+  accountId: string,
+  platformVideoId: string,
+): Promise<{
+  ok: boolean;
+  data: {
+    id: number; status: string; platform: string; title: string; link: string;
+    publication_id: string; reused: boolean; file_hash: string;
+  };
 }> {
   return http(`/api/publish/${videoOutId}/mark-published`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ platform, title, link }),
+    body: JSON.stringify({
+      platform, title, link,
+      account_id: accountId,
+      platform_video_id: platformVideoId,
+    }),
   });
+}
+
+export function listPublications(videoOutId?: number): Promise<{
+  ok: boolean; data: { items: PublicationRow[]; count: number };
+}> {
+  const q = videoOutId ? `?video_out_id=${videoOutId}` : "";
+  return http(`/api/publish/publications${q}`);
 }
 
 export interface MetricRow {
   id: number;
   video_out_id: number;
+  publication_id: string | null;
   play: number; like: number; comment: number; share: number;
   favorite: number; follow_gain: number;
   completion_rate: number | null; source: string; fetch_time: string | null;
@@ -373,8 +416,12 @@ export function importMetricsCsv(file: File): Promise<{ ok: boolean; data: { imp
   return http("/api/publish/metrics/import-csv", { method: "POST", body: fd });
 }
 
-export function listMetrics(videoOutId = 0): Promise<{ ok: boolean; data: { items: MetricRow[] } }> {
-  return http(`/api/publish/metrics?video_out_id=${videoOutId}`);
+export function listMetrics(videoOutId = 0, publicationId = ""): Promise<{ ok: boolean; data: { items: MetricRow[] } }> {
+  const p = new URLSearchParams();
+  if (videoOutId) p.set("video_out_id", String(videoOutId));
+  if (publicationId) p.set("publication_id", publicationId);
+  const q = p.toString();
+  return http(`/api/publish/metrics${q ? `?${q}` : ""}`);
 }
 
 export interface AnalysisItem {

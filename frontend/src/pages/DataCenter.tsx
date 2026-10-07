@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   addMetrics, getOverviewStats, importMetricsCsv, listAnalyses, listDecisionParams,
-  listKnowledge, listMetrics, listVideoOuts, markPublished, runAttribution,
-  setKnowledgeStatus,
+  listKnowledge, listMetrics, listPublications, listVideoOuts, markPublished,
+  runAttribution, setKnowledgeStatus,
 } from "../api";
-import type { AnalysisItem, KnowledgeItem, OverviewStats } from "../api";
+import type { AnalysisItem, KnowledgeItem, OverviewStats, PublicationRow } from "../api";
 
 export default function DataCenter() {
   const [tab, setTab] = useState<"publish" | "analyze" | "knowledge">("publish");
@@ -73,22 +73,27 @@ function OverviewBar({ stats }: { stats: OverviewStats | null }) {
 /* ---------------- 发布与数据 ---------------- */
 function PublishTab() {
   const [outs, setOuts] = useState<{ id: number; status: string; file_path: string | null; created_at: string | null }[]>([]);
-  const [metrics, setMetrics] = useState<{ id: number; video_out_id: number; play: number; like: number; comment: number; share: number; favorite: number; completion_rate: number | null; source: string; is_invested: boolean }[]>([]);
+  const [metrics, setMetrics] = useState<{ id: number; video_out_id: number; publication_id: string | null; play: number; like: number; comment: number; share: number; favorite: number; completion_rate: number | null; source: string; is_invested: boolean }[]>([]);
+  const [pubs, setPubs] = useState<PublicationRow[]>([]);
   const [toast, setToast] = useState<{ msg: string; kind: "ok" | "err" } | null>(null);
   const [busy, setBusy] = useState(false);
   const [pubPlatform, setPubPlatform] = useState("抖音");
   const [pubTitle, setPubTitle] = useState("");
   const [pubLink, setPubLink] = useState("");
+  // P6.7（T26）：账号 + 平台视频ID 是发布三元组的一部分，缺一后端直接 400。
+  const [pubAccount, setPubAccount] = useState("");
+  const [pubVideoId, setPubVideoId] = useState("");
   const csvRef = useRef<HTMLInputElement>(null);
   const [form, setForm] = useState({
     video_out_id: 0, play: "", like: "", comment: "", share: "",
-    favorite: "", completion_rate: "", is_invested: false,
+    favorite: "", completion_rate: "", is_invested: false, publication_id: "",
   });
 
   const load = useCallback(async () => {
-    const [o, m] = await Promise.all([listVideoOuts(), listMetrics()]);
+    const [o, m, p] = await Promise.all([listVideoOuts(), listMetrics(), listPublications()]);
     setOuts(o.data.items);
     setMetrics(m.data.items);
+    setPubs(p.data.items);
   }, []);
 
   useEffect(() => { load().catch(() => {}); }, [load]);
@@ -99,13 +104,21 @@ function PublishTab() {
   }, [toast]);
 
   const onPublish = async (id: number) => {
+    if (!pubAccount.trim() || !pubVideoId.trim()) {
+      setToast({ msg: "账号与平台视频ID 必填 —— 发布记录要靠它们才能与平台数据对上", kind: "err" });
+      return;
+    }
     setBusy(true);
     try {
-      await markPublished(id, pubPlatform, pubTitle, pubLink);
-      setToast({ msg: `成片 #${id} 已标记发布（${pubPlatform}）`, kind: "ok" });
+      const r = await markPublished(id, pubPlatform, pubTitle, pubLink, pubAccount.trim(), pubVideoId.trim());
+      setToast({
+        msg: `成片 #${id} 已登记发布（${pubPlatform}/${pubAccount}）publication_id=${r.data.publication_id.slice(0, 8)}…`,
+        kind: "ok",
+      });
+      setPubVideoId("");
       await load();
     } catch (e) {
-      setToast({ msg: `操作失败: ${(e as Error).message}`, kind: "err" });
+      setToast({ msg: `发布被拒: ${(e as Error).message}`, kind: "err" });
     } finally {
       setBusy(false);
     }
@@ -126,10 +139,11 @@ function PublishTab() {
         favorite: Number(form.favorite) || 0,
         completion_rate: form.completion_rate === "" ? null : Number(form.completion_rate),
         is_invested: form.is_invested,
+        // T26：「指标不混在作品 ID 上」—— 指标要落到**哪一次发布**上。
+        publication_id: form.publication_id || null,
       });
       setToast({ msg: `已录入 #${form.video_out_id} 指标`, kind: "ok" });
-      setForm({ ...form, play: "", like: "", comment: "", share: "", favorite: "", completion_rate: "" });
-      await load();
+      setForm({ ...form, play: "", like: "", comment: "", share: "", favorite: "", completion_rate: "" });      await load();
     } catch (e) {
       setToast({ msg: `录入失败: ${(e as Error).message}`, kind: "err" });
     } finally {
@@ -160,10 +174,12 @@ function PublishTab() {
 
       <div className="card" style={{ marginBottom: 14 }}>
         <div className="section-title" style={{ marginTop: 0 }}>成片发布记录（手动录入，系统不自动发布）</div>
-        <div className="toolbar" style={{ marginBottom: 8 }}>
+        <div className="toolbar" style={{ marginBottom: 8, flexWrap: "wrap" }}>
           <input type="text" value={pubPlatform} onChange={(e) => setPubPlatform(e.target.value)} style={{ width: 100 }} />
-          <input type="text" placeholder="发布标题（用于 CSV 标题匹配，可选）" value={pubTitle} onChange={(e) => setPubTitle(e.target.value)} style={{ width: 240 }} />
-          <input type="text" placeholder="发布链接（可选）" value={pubLink} onChange={(e) => setPubLink(e.target.value)} style={{ width: 240 }} />
+          <input type="text" placeholder="账号（必填）" value={pubAccount} onChange={(e) => setPubAccount(e.target.value)} style={{ width: 130 }} />
+          <input type="text" placeholder="平台视频ID（必填）" value={pubVideoId} onChange={(e) => setPubVideoId(e.target.value)} style={{ width: 150 }} />
+          <input type="text" placeholder="发布标题（用于 CSV 标题匹配，可选）" value={pubTitle} onChange={(e) => setPubTitle(e.target.value)} style={{ width: 220 }} />
+          <input type="text" placeholder="发布链接（可选）" value={pubLink} onChange={(e) => setPubLink(e.target.value)} style={{ width: 200 }} />
           <button className="btn sm" onClick={() => importMetricsCsvCsv()}>CSV 导入指标</button>
           <input ref={csvRef} type="file" accept=".csv" hidden onChange={(e) => onCsv(e.target.files)} />
         </div>
@@ -200,6 +216,45 @@ function PublishTab() {
       </div>
 
       <div className="card" style={{ marginBottom: 14 }}>
+        <div className="section-title" style={{ marginTop: 0 }}>
+          发布记录 Publications（同文件多次发布 = 多条，各自 publication_id）
+        </div>
+        <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+          <thead>
+            <tr style={{ background: "var(--panel-2)", color: "var(--text-dim)" }}>
+              <th style={{ padding: 6, textAlign: "left" }}>publication_id</th>
+              <th style={{ padding: 6 }}>成片</th>
+              <th style={{ padding: 6 }}>平台</th>
+              <th style={{ padding: 6 }}>账号</th>
+              <th style={{ padding: 6 }}>平台视频ID</th>
+              <th style={{ padding: 6 }}>绑定文件 hash</th>
+              <th style={{ padding: 6 }}>状态</th>
+            </tr>
+          </thead>
+          <tbody>
+            {pubs.slice(0, 20).map((p) => (
+              <tr key={p.publication_id} style={{ borderTop: "1px solid var(--border)" }}>
+                <td style={{ padding: 6, fontFamily: "monospace" }}>{p.publication_id.slice(0, 8)}…</td>
+                <td style={{ padding: 6, textAlign: "center" }}>#{p.render_id}</td>
+                <td style={{ padding: 6, textAlign: "center" }}>{p.platform}</td>
+                <td style={{ padding: 6, textAlign: "center" }}>{p.account_id}</td>
+                <td style={{ padding: 6, textAlign: "center" }}>{p.platform_video_id}</td>
+                <td style={{ padding: 6, textAlign: "center", fontFamily: "monospace" }}>
+                  {p.file_hash ? `${p.file_hash.slice(0, 8)}…` : "-"}
+                </td>
+                <td style={{ padding: 6, textAlign: "center" }}>{p.status}</td>
+              </tr>
+            ))}
+            {pubs.length === 0 && (
+              <tr><td colSpan={7} style={{ padding: 10, color: "var(--text-dim)" }}>
+                还没有发布记录 —— 先在上表填「账号 + 平台视频ID」再点「标记已发布」。
+              </td></tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      <div className="card" style={{ marginBottom: 14 }}>
         <div className="section-title" style={{ marginTop: 0 }}>录入指标（先在上表点「录入」选中成片）</div>
         <div className="toolbar" style={{ flexWrap: "wrap" }}>
           <input type="number" placeholder="播放" value={form.play} onChange={(e) => setForm({ ...form, play: e.target.value })} style={{ width: 90 }} />
@@ -212,6 +267,19 @@ function PublishTab() {
             <input type="checkbox" checked={form.is_invested} onChange={(e) => setForm({ ...form, is_invested: e.target.checked })} />
             投流
           </label>
+          <select
+            value={form.publication_id}
+            onChange={(e) => setForm({ ...form, publication_id: e.target.value })}
+            style={{ width: 220, fontSize: 12 }}
+            title="这条指标属于哪一次发布（T26：指标不混在作品 ID 上）"
+          >
+            <option value="">（不指定发布 ⇒ 归作品层面）</option>
+            {pubs.filter((p) => p.render_id === form.video_out_id).map((p) => (
+              <option key={p.publication_id} value={p.publication_id}>
+                {p.publication_id.slice(0, 8)}… {p.account_id}/{p.platform_video_id}
+              </option>
+            ))}
+          </select>
           <button className="btn primary sm" onClick={onAddMetric} disabled={busy || form.video_out_id === 0}>
             保存指标（#{form.video_out_id || "-"}）
           </button>
@@ -224,6 +292,7 @@ function PublishTab() {
           <thead>
             <tr style={{ background: "var(--panel-2)", color: "var(--text-dim)" }}>
               <th style={{ padding: 6, textAlign: "left" }}>成片</th>
+              <th style={{ padding: 6 }}>发布</th>
               <th style={{ padding: 6 }}>播放</th><th style={{ padding: 6 }}>点赞</th>
               <th style={{ padding: 6 }}>评论</th><th style={{ padding: 6 }}>分享</th>
               <th style={{ padding: 6 }}>收藏</th><th style={{ padding: 6 }}>完播率</th>
@@ -235,6 +304,9 @@ function PublishTab() {
             {metrics.slice(0, 20).map((m) => (
               <tr key={m.id} style={{ borderTop: "1px solid var(--border)" }}>
                 <td style={{ padding: 6 }}>#{m.video_out_id}</td>
+                <td style={{ padding: 6, textAlign: "center", fontFamily: "monospace" }}>
+                  {m.publication_id ? `${m.publication_id.slice(0, 8)}…` : "-"}
+                </td>
                 <td style={{ padding: 6, textAlign: "center" }}>{m.play}</td>
                 <td style={{ padding: 6, textAlign: "center" }}>{m.like}</td>
                 <td style={{ padding: 6, textAlign: "center" }}>{m.comment}</td>
