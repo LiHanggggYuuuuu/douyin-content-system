@@ -9,7 +9,8 @@
 2. ``BusinessReport`` —— **业务必检**（**复用**既有判据，不另写一份口径）：
    商品身份无冲突（``asset_index.check_assets_for_production``）、
    所有事实版本仍有效（``product_catalog.latest_fact_version``）。
-3. ``ReviewReport`` —— **人工复核**（主 PRD §10 C-03 八项勾选 + 决定 + 原因 + 复核人）。
+3. ``ReviewReport`` —— **人工复核**（主 PRD §10 C-03 八项 + 验收矩阵 T25 补充四项勾选
+   + 决定 + 原因 + 复核人 + **退回指向**）。
 
 三条不许违反的纪律
 ------------------
@@ -38,7 +39,7 @@ import json
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 from .. import config
 
@@ -283,6 +284,48 @@ class BusinessReport(_ReportBase):
 
 
 @dataclass(frozen=True)
+class ReviewRejection:
+    """一条"退回具体镜头/事实"的**结构化**指向。
+
+    主 PRD §10 C-03 与 T25 预期都写着「关键项任何一项失败都**退回具体镜头/事实**」。
+    自由的 ``reason`` 文本说不清"退的是哪一段"，所以把指向结构化 —— 一条失败项
+    至少对应一条指向，且指向必须落在 **镜头 / 素材 / 事实版本** 三者之一上。
+
+    ⚠️ 这里**只校验形状**（有没有指、指到哪类对象）。"这个 shot 是否真的属于这份
+    计划"要连库才能判，那一步在 API 层（``api/renders.py``）做 —— 本模块不做 I/O。
+    """
+
+    #: 指向哪一个复核项（取值必须是 ``REVIEW_ITEMS`` 之一）。
+    item: str
+    #: ``asset_shots.id``。
+    shot_id: str | None = None
+    #: ``assets.id``。
+    asset_id: int | None = None
+    #: ``fact_versions.id``。
+    fact_version_id: str | None = None
+    #: 人对这条指向的说明（"第 3 段手腕被袖口挡住"）。
+    note: str = ""
+
+    @property
+    def targets(self) -> tuple[str, ...]:
+        """"具体镜头/事实"的落点 —— 至少一个，否则这条指向是空的。"""
+        out: list[str] = []
+        if self.shot_id not in (None, ""):
+            out.append(f"shot:{self.shot_id}")
+        if self.asset_id not in (None, ""):
+            out.append(f"asset:{self.asset_id}")
+        if self.fact_version_id not in (None, ""):
+            out.append(f"fact:{self.fact_version_id}")
+        return tuple(out)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"item": self.item, "shot_id": self.shot_id, "asset_id": self.asset_id,
+                "fact_version_id": self.fact_version_id, "note": self.note,
+                "label": REVIEW_LABELS.get(self.item, self.item),
+                "targets": list(self.targets)}
+
+
+@dataclass(frozen=True)
 class ReviewReport:
     """人工复核（契约 §3 ``render_versions.review_report`` / §11 ``/renders/{id}/review``）。"""
 
@@ -291,16 +334,30 @@ class ReviewReport:
     reason: str
     reviewer: str
     unreviewed: tuple[str, ...] = ()
+    rejections: tuple[ReviewRejection, ...] = ()
 
     @property
     def approved(self) -> bool:
         return self.decision == DECISION_APPROVED
+
+    @property
+    def failed_items(self) -> tuple[str, ...]:
+        """判为 ``False`` 的复核项（按清单顺序）。"""
+        return tuple(k for k in REVIEW_ITEMS if self.checks.get(k) is False)
+
+    @property
+    def rejected_items(self) -> tuple[str, ...]:
+        """被**指向**退回的复核项（去重、按清单顺序）。"""
+        pointed = {r.item for r in self.rejections}
+        return tuple(k for k in REVIEW_ITEMS if k in pointed)
 
     def as_dict(self) -> dict[str, Any]:
         return {"decision": self.decision, "checks": dict(self.checks),
                 "reason": self.reason, "reviewer": self.reviewer,
                 "unreviewed": list(self.unreviewed),
                 "approved": self.approved,
+                "failed_items": list(self.failed_items),
+                "rejections": [r.as_dict() for r in self.rejections],
                 "labels": {k: REVIEW_LABELS.get(k, k) for k in self.checks},
                 "sources": {k: REVIEW_SOURCES.get(k, "") for k in self.checks}}
 
@@ -872,12 +929,34 @@ def _stale_fact_versions(db, fact_version_ids: list[str]) -> tuple[list[str], li
 
 
 # ------------------------------------------------------------------ 人工复核
+def _coerce_rejection(raw: Any) -> ReviewRejection:
+    """把 ``ReviewRejection`` 或等价映射统一成 ``ReviewRejection``。"""
+    if isinstance(raw, ReviewRejection):
+        return raw
+    if isinstance(raw, dict):
+        asset_id = raw.get("asset_id")
+        return ReviewRejection(
+            item=str(raw.get("item") or ""),
+            shot_id=(raw.get("shot_id") or None),
+            asset_id=(None if asset_id in (None, "") else int(asset_id)),
+            fact_version_id=(raw.get("fact_version_id") or None),
+            note=str(raw.get("note") or ""),
+        )
+    raise QualityGateError(f"退回指向必须是 ReviewRejection 或映射，收到 {type(raw).__name__}")
+
+
 def build_review(*, checks: dict[str, bool], decision: str, reason: str = "",
-                 reviewer: str = "") -> ReviewReport:
+                 reviewer: str = "",
+                 rejections: Sequence[ReviewRejection | dict] = ()) -> ReviewReport:
     """构造人工复核记录。**不合格的"批准"在这里就被拒收。**
 
     主 PRD §10 C-03：「关键项任何一项失败都退回具体镜头/事实；不能平均打分掩盖
-    串货或虚假承诺」⇒ 任一项为假却标 ``APPROVED`` 是非法输入，直接抛错。
+    串货或虚假承诺」⇒ 两条硬约束：
+
+    * 任一项为假却标 ``APPROVED`` 是非法输入，直接抛错；
+    * 非批准决定下，**每个判为 False 的复核项都必须带至少一条指向具体
+      镜头/素材/事实的 ``ReviewRejection``** —— 只写一句自由文本原因不算
+      "退回具体镜头/事实"（T25 原文要求）。反向地，指向了没判失败的项也拒收。
     """
     decision = (decision or "").strip().upper()
     if decision not in REVIEW_DECISIONS:
@@ -891,6 +970,19 @@ def build_review(*, checks: dict[str, bool], decision: str, reason: str = "",
     unreviewed = tuple(k for k in REVIEW_ITEMS if k not in normalized)
     failed_items = [k for k in REVIEW_ITEMS if normalized.get(k) is False]
 
+    rejects = tuple(_coerce_rejection(r) for r in rejections)
+
+    # 指向的合法性先判：项名不认识 / 指向空 —— 这两条与决定无关，先拦掉
+    bad_item = sorted({r.item for r in rejects} - set(REVIEW_ITEMS))
+    if bad_item:
+        raise QualityGateError(
+            f"退回指向了未知复核项：{bad_item}；合法项={list(REVIEW_ITEMS)}")
+    empty_pointers = sorted({r.item for r in rejects if not r.targets})
+    if empty_pointers:
+        labels = "、".join(REVIEW_LABELS.get(k, k) for k in empty_pointers)
+        raise QualityGateError(
+            f"退回必须写明具体镜头/素材/事实，以下指向没有落点：{labels}")
+
     if decision == DECISION_APPROVED:
         if unreviewed:
             labels = "、".join(REVIEW_LABELS[k] for k in unreviewed)
@@ -898,15 +990,28 @@ def build_review(*, checks: dict[str, bool], decision: str, reason: str = "",
         if failed_items:
             labels = "、".join(REVIEW_LABELS[k] for k in failed_items)
             raise QualityGateError(f"存在未通过项，不能批准：{labels}")
-    elif not (reason or "").strip():
-        raise QualityGateError("退回/拒绝必须写明原因（原文：退回具体镜头/事实）")
+        if rejects:
+            raise QualityGateError("批准不得附带退回指向（原文：退回具体镜头/事实）")
+    else:
+        if not (reason or "").strip():
+            raise QualityGateError("退回/拒绝必须写明原因（原文：退回具体镜头/事实）")
+        pointed = {r.item for r in rejects}
+        missing = [k for k in failed_items if k not in pointed]
+        if missing:
+            labels = "、".join(REVIEW_LABELS[k] for k in missing)
+            raise QualityGateError(
+                f"退回必须逐项指向具体镜头/事实，以下失败项没有指向：{labels}")
+        stray = sorted({r.item for r in rejects if r.item not in failed_items})
+        if stray:
+            labels = "、".join(REVIEW_LABELS.get(k, k) for k in stray)
+            raise QualityGateError(f"退回指向的项并未判为失败：{labels}")
 
     if not (reviewer or "").strip():
         raise QualityGateError("复核人必填（无记名复核无法追问）")
 
     return ReviewReport(decision=decision, checks=normalized,
                         reason=(reason or "").strip(), reviewer=reviewer.strip(),
-                        unreviewed=unreviewed)
+                        unreviewed=unreviewed, rejections=rejects)
 
 
 # ------------------------------------------------------------------ 汇总
@@ -1072,7 +1177,8 @@ __all__ = [
     "DECISION_APPROVED", "DECISION_NEEDS_FIX", "DECISION_REJECTED",
     "DEFAULT_WIDTH", "DEFAULT_HEIGHT", "DEFAULT_FPS", "DEFAULT_CODEC",
     "DEFAULT_PIXEL_FORMAT", "DEFAULT_SAFE_AREA",
-    "CheckItem", "TechnicalReport", "BusinessReport", "ReviewReport", "QualityVerdict",
+    "CheckItem", "TechnicalReport", "BusinessReport", "ReviewRejection",
+    "ReviewReport", "QualityVerdict",
     "RenderSpec", "QualityGateError",
     "plan_duration_ms", "spec_from_plan",
     "probe_media", "decode_ok", "faststart_ready",

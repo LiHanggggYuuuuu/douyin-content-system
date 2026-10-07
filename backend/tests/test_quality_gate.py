@@ -489,10 +489,119 @@ def test_review_accepts_a_complete_approval_and_records_the_current_decision():
 
 
 def test_review_can_return_a_subset_when_not_approving():
-    rep = qg.build_review(checks={qg.REVIEW_DISPLAY_VISIBLE: False},
-                          decision="NEEDS_FIX", reason="第 2 段佩戴看不见", reviewer="张三")
+    rep = qg.build_review(
+        checks={qg.REVIEW_DISPLAY_VISIBLE: False},
+        decision="NEEDS_FIX", reason="第 2 段佩戴看不见",
+        rejections=[qg.ReviewRejection(item=qg.REVIEW_DISPLAY_VISIBLE, shot_id="shot-2",
+                                       note="手腕被袖口挡住")],
+        reviewer="张三")
     assert rep.approved is False
     assert rep.unreviewed, "没勾的项要如实列出来"
+    assert rep.failed_items == (qg.REVIEW_DISPLAY_VISIBLE,)
+    assert rep.rejected_items == (qg.REVIEW_DISPLAY_VISIBLE,)
+    assert rep.as_dict()["rejections"][0]["shot_id"] == "shot-2"
+
+
+# ---------------------------------------------- D2 T25：退回必须指向具体镜头/事实
+def test_review_returning_requires_a_pointer_to_a_concrete_shot_or_fact():
+    """★ T25 原文「关键项任何一项失败都退回具体镜头/事实」—— 只写自由文本不算。"""
+    with pytest.raises(qg.QualityGateError) as e:
+        qg.build_review(checks={**_ALL_TRUE, qg.REVIEW_COLOR_TRUE: False},
+                        decision="NEEDS_FIX", reason="颜色不对", reviewer="张三")
+    assert "具体镜头/事实" in str(e.value)
+    assert "颜色真实" in str(e.value)
+
+
+def test_review_approval_may_not_carry_rejections():
+    with pytest.raises(qg.QualityGateError) as e:
+        qg.build_review(checks=_ALL_TRUE, decision="APPROVED", reviewer="张三",
+                        rejections=[qg.ReviewRejection(item=qg.REVIEW_COLOR_TRUE,
+                                                       fact_version_id="fv-1")])
+    assert "批准" in str(e.value)
+
+
+def test_review_rejects_a_pointer_that_is_not_a_failed_item():
+    with pytest.raises(qg.QualityGateError) as e:
+        qg.build_review(checks={**_ALL_TRUE, qg.REVIEW_COLOR_TRUE: False},
+                        decision="REJECTED", reason="颜色不真实",
+                        rejections=[
+                            qg.ReviewRejection(item=qg.REVIEW_COLOR_TRUE, shot_id="shot-1"),
+                            qg.ReviewRejection(item=qg.REVIEW_SPEECH_NATURAL,
+                                               shot_id="shot-2")],
+                        reviewer="张三")
+    assert "并未判为失败" in str(e.value)
+    assert "口播自然可懂" in str(e.value)
+
+
+def test_review_lists_every_failed_item_that_lacks_a_pointer():
+    """两个失败项只指了一个 ⇒ 报出的必须是**没指的那个**（不能只说"有失败项"）。"""
+    with pytest.raises(qg.QualityGateError) as e:
+        qg.build_review(checks={**_ALL_TRUE, qg.REVIEW_COLOR_TRUE: False,
+                                qg.REVIEW_SINGLE_SELLING_POINT: False},
+                        decision="NEEDS_FIX", reason="两处都要改",
+                        rejections=[qg.ReviewRejection(item=qg.REVIEW_COLOR_TRUE,
+                                                       shot_id="shot-1")],
+                        reviewer="张三")
+    assert "主要卖点单一" in str(e.value)
+    assert "颜色真实" not in str(e.value)
+
+
+def test_review_rejection_must_name_a_shot_asset_or_fact():
+    with pytest.raises(qg.QualityGateError) as e:
+        qg.build_review(checks={**_ALL_TRUE, qg.REVIEW_COLOR_TRUE: False},
+                        decision="NEEDS_FIX", reason="颜色不真实",
+                        rejections=[qg.ReviewRejection(item=qg.REVIEW_COLOR_TRUE)],
+                        reviewer="张三")
+    assert "具体镜头/素材/事实" in str(e.value)
+
+
+def test_review_rejection_must_name_a_known_item():
+    with pytest.raises(qg.QualityGateError) as e:
+        qg.build_review(checks={**_ALL_TRUE, qg.REVIEW_COLOR_TRUE: False},
+                        decision="NEEDS_FIX", reason="颜色不真实",
+                        rejections=[qg.ReviewRejection(item="vibes_off", shot_id="shot-1")],
+                        reviewer="张三")
+    assert "未知复核项" in str(e.value)
+
+
+def test_review_rejection_can_point_at_a_fact_version_not_only_a_shot():
+    """指向可以是**镜头**，也可以是**事实版本** —— 串货/虚假承诺退的是事实，不是画面。"""
+    rep = qg.build_review(
+        checks={**_ALL_TRUE, qg.REVIEW_HOOK_CONSISTENT: False},
+        decision="REJECTED", reason="开头承诺了不存在的防水等级",
+        rejections=[qg.ReviewRejection(item=qg.REVIEW_HOOK_CONSISTENT,
+                                       fact_version_id="fv-waterproof-1",
+                                       note="口播称 IPX8，事实版本里没有这一条")],
+        reviewer="张三")
+    view = rep.as_dict()["rejections"][0]
+    assert view["fact_version_id"] == "fv-waterproof-1"
+    assert view["targets"] == ["fact:fv-waterproof-1"]
+    assert view["label"] == "开头与后文承诺一致"
+
+
+def test_review_rejection_accepts_a_plain_mapping_from_the_api_layer():
+    rep = qg.build_review(checks={**_ALL_TRUE, qg.REVIEW_DISPLAY_VISIBLE: False},
+                          decision="NEEDS_FIX", reason="第 1 段看不清",
+                          rejections=[{"item": qg.REVIEW_DISPLAY_VISIBLE,
+                                       "asset_id": 42, "note": "翻包镜头抖"}],
+                          reviewer="张三")
+    assert rep.rejections[0].asset_id == 42
+    assert rep.rejections[0].targets == ("asset:42",)
+
+
+def test_review_return_can_point_at_several_items_at_once():
+    rep = qg.build_review(
+        checks={**_ALL_TRUE, qg.REVIEW_COLOR_TRUE: False,
+                qg.REVIEW_SINGLE_SELLING_POINT: False},
+        decision="NEEDS_FIX", reason="既偏色又三个卖点并列",
+        rejections=[qg.ReviewRejection(item=qg.REVIEW_COLOR_TRUE, fact_version_id="fv-1"),
+                    qg.ReviewRejection(item=qg.REVIEW_SINGLE_SELLING_POINT,
+                                       shot_id="shot-3",
+                                       note="第 3 段并列讲了三档容量")],
+        reviewer="张三")
+    assert rep.failed_items == (qg.REVIEW_COLOR_TRUE, qg.REVIEW_SINGLE_SELLING_POINT)
+    assert rep.rejected_items == (qg.REVIEW_COLOR_TRUE, qg.REVIEW_SINGLE_SELLING_POINT)
+    assert len(rep.rejections) == 2
 
 
 def test_review_checklist_is_c03_verbatim_plus_the_t25_extras():
@@ -600,7 +709,10 @@ def test_publishable_from_stored_uses_the_review_passed_in_not_the_stored_one():
     ).as_dict()
     approved = qg.build_review(checks=_ALL_TRUE, decision="APPROVED", reviewer="张三")
     rejected = qg.build_review(checks={qg.REVIEW_COLOR_TRUE: False},
-                               decision="NEEDS_FIX", reason="颜色偏", reviewer="李四")
+                               decision="NEEDS_FIX", reason="颜色偏",
+                               rejections=[qg.ReviewRejection(
+                                   item=qg.REVIEW_COLOR_TRUE, shot_id="shot-1")],
+                               reviewer="李四")
     assert qg.publishable_from_stored(stored, approved)["publishable"] is True
     assert qg.publishable_from_stored(stored, rejected)["publishable"] is False
 
