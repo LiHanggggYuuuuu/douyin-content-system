@@ -684,6 +684,95 @@ def test_verdict_is_publishable_only_when_all_three_layers_agree(monkeypatch, db
     assert verdict.publishable is True
 
 
+# ------------------------------- E2 T25 负例：文件有效（机械 PASS）但人工退回
+def _three_layer_ready(db_session, source, monkeypatch):
+    """三层都判得了的现场：机械（stub 成合规媒体）+ 业务（身份/事实齐备）+ 人工（未做）。"""
+    _stub(monkeypatch)
+    _, variant, _ = make_ready_product(db_session, source())
+    a = _asset(db_session)
+    _confirm(db_session, a, variant.id)
+    v1 = catalog.create_fact_version(
+        db_session, variant=variant,
+        facts={"length_cm": {"value": 45, "source": "OWNER_MEASURED", "evidence": ["m"]}},
+        approve=True, approved_by="店主张三")
+    db_session.commit()
+    return _fully_planned_spec(asset_ids=(a.id,), fact_version_ids=(v1.id,))
+
+
+def test_t25_valid_file_but_wearability_invisible_is_returned_not_published(
+        monkeypatch, db_session, tmp_path, source):
+    """★ T25 负例原形：「**文件有效但佩戴不可见**」。
+
+    机械必检**全判过**（文件本身没毛病）—— 但「展示看得清」判不通过并退回具体镜头
+    ⇒ `publishable` 必须为假。这正是 T24 末句「机械通过**独立于**人工内容审核」的
+    可观察形态：一处全绿、一处退回，两件事同时成立。
+    """
+    spec = _three_layer_ready(db_session, source, monkeypatch)
+    review = qg.build_review(
+        checks={**_ALL_TRUE, qg.REVIEW_DISPLAY_VISIBLE: False},
+        decision="NEEDS_FIX", reason="第 2 段手腕被袖口挡住，佩戴看不见",
+        rejections=[qg.ReviewRejection(item=qg.REVIEW_DISPLAY_VISIBLE,
+                                       shot_id="shot-2", note="袖口遮挡")],
+        reviewer="张三")
+    verdict = qg.gate_file("x.mp4", spec, db=db_session, review=review)
+
+    # 机械 / 业务那两层：干干净净（文件有效）
+    assert verdict.technical.failed == () and verdict.technical.fully_evaluated is True
+    assert verdict.business.failed == () and verdict.business.fully_evaluated is True
+    assert verdict.code is None
+    # 人工那层：退了，且退到**具体镜头**
+    assert verdict.review.approved is False
+    assert verdict.review.rejections[0].shot_id == "shot-2"
+    assert verdict.publishable is False, "机械全过也要因人工退回而不可发布"
+
+    out = qg.publishable_from_stored(verdict.as_dict(), review)
+    assert out["publishable"] is False
+    assert out["failed_items"] == [qg.REVIEW_DISPLAY_VISIBLE]
+    assert out["rejections"][0]["targets"] == ["shot:shot-2"]
+    assert "人工复核决定" in " ".join(out["blocking_reasons"])
+
+
+@pytest.mark.parametrize("item,rejection_kw,reason", [
+    (qg.REVIEW_COLOR_TRUE, {"shot_id": "shot-1"}, "饰品颜色失真：实拍偏黄"),
+    (qg.REVIEW_HOOK_CONSISTENT, {"fact_version_id": "fv-waterproof"},
+     "开头承诺了事实版本里没有的防水等级（无依据承诺）"),
+    (qg.REVIEW_SINGLE_SELLING_POINT, {"shot_id": "shot-3"},
+     "第 3 段并列讲了三档容量，主要卖点不单一"),
+    (qg.REVIEW_SUBTITLE_CLEAR_OF_PRODUCT, {"shot_id": "shot-1"},
+     "字幕压在项链主体上，挡住了细节"),
+])
+def test_t25_negative_variants_all_block_publishing(item, rejection_kw, reason,
+                                                    monkeypatch, db_session, tmp_path, source):
+    """颜色失真 / 无依据承诺 / 多卖点 / 字幕挡商品：机械全过，人工各退一项 ⇒ 一律不可发布。"""
+    spec = _three_layer_ready(db_session, source, monkeypatch)
+    review = qg.build_review(checks={**_ALL_TRUE, item: False}, decision="REJECTED",
+                             reason=reason,
+                             rejections=[qg.ReviewRejection(item=item, **rejection_kw)],
+                             reviewer="张三")
+    verdict = qg.gate_file("x.mp4", spec, db=db_session, review=review)
+    assert verdict.technical.failed == (), "机械那层不该因为人工的判定而变红"
+    assert verdict.code is None
+    assert verdict.publishable is False
+    out = qg.publishable_from_stored(verdict.as_dict(), review)
+    assert out["publishable"] is False and out["failed_items"] == [item]
+    # 退回指向带上中文名 —— 界面/报告靠它显示"退的是哪一条"
+    assert out["rejections"][0]["label"] == qg.REVIEW_LABELS[item]
+    assert out["review"]["decision"] == "REJECTED"
+
+
+def test_t25_same_review_approving_all_items_becomes_publishable(monkeypatch, db_session,
+                                                                tmp_path, source):
+    """**反向对照**：同一现场，把那一项改判为通过并批准 ⇒ 立刻变成可发布。
+
+    没有这一条，"不可发布"就可能是别的原因（业务没判、机械没判）造成的假象。
+    """
+    spec = _three_layer_ready(db_session, source, monkeypatch)
+    review = qg.build_review(checks=_ALL_TRUE, decision="APPROVED", reviewer="张三")
+    verdict = qg.gate_file("x.mp4", spec, db=db_session, review=review)
+    assert verdict.publishable is True
+    assert qg.publishable_from_stored(verdict.as_dict(), review)["publishable"] is True
+
+
 def test_verdict_code_is_quality_failed_when_mechanical_fails(monkeypatch):
     _stub(monkeypatch, media=_media(width=1, height=1))
     verdict = qg.evaluate(qg.check_technical("x.mp4", _fully_planned_spec()))
