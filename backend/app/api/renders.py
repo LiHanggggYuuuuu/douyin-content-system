@@ -46,7 +46,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ..database import get_db
-from ..models import VideoOut
+from ..models import EditPlan, VideoOut
 from ..services import quality_gate as qg
 
 router = APIRouter(prefix="/api/v1", tags=["renders"])
@@ -138,6 +138,21 @@ def run_quality(video_out_id: int, payload: QualityRun | None = None,
     return {"ok": True, "data": _quality_payload(vo)}
 
 
+class RejectionIn(BaseModel):
+    """一条退回指向：**具体镜头 / 素材 / 事实版本** 至少落一个。
+
+    主 PRD §10 C-03 / T25 原文「关键项任何一项失败都退回具体镜头/事实」。
+    形状校验在 ``quality_gate.build_review``；**"这条指向是否属于本成片所依据的
+    计划"** 在下面 ``_check_rejections_within_plan`` 单独判（那一步要连库）。
+    """
+
+    item: str
+    shot_id: str | None = None
+    asset_id: int | None = None
+    fact_version_id: str | None = None
+    note: str = ""
+
+
 class ReviewSubmit(BaseModel):
     """契约 §11 ``POST /renders/{id}/review`` 的入参（检查项、决定、reason）。"""
 
@@ -146,6 +161,68 @@ class ReviewSubmit(BaseModel):
     decision: str = Field(pattern="^(APPROVED|NEEDS_FIX|REJECTED)$")
     reason: str = ""
     reviewer: str = Field(min_length=1)
+    #: 退回指向（非批准决定下，每个判 False 的项都必须有至少一条）。
+    rejections: list[RejectionIn] = Field(default_factory=list)
+
+
+def _plan_scope(db: Session, plan_id: str | None) -> dict | None:
+    """读回该成片依据的计划，给出**允许被退回指向**的三类 id 集合。
+
+    ⚠️ 只读 ``edit_plans`` 那一行（``to_document()`` 的契约 §7 形状），
+    **不去查**它引用的镜头/素材当前是否还在库 —— 这里判的是"指向是否属于这份
+    计划的输入"，不是"指向是否真实存在"。两件事，别混。
+    """
+    if not plan_id:
+        return None
+    plan = db.get(EditPlan, str(plan_id))
+    if plan is None:
+        return None
+    doc = plan.to_document()
+    segs = doc.get("segments") or []
+
+    def _as_int(v):
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return None
+
+    shot_ids = {str(s["shot_id"]) for s in segs if s.get("shot_id")}
+    asset_ids = {i for i in (_as_int(s.get("asset_id")) for s in segs) if i is not None}
+    fact_ids = {str(v) for v in (doc.get("fact_version_ids") or [])}
+    return {"plan_id": plan.id, "shot_ids": shot_ids, "asset_ids": asset_ids,
+            "fact_version_ids": fact_ids}
+
+
+def _check_rejections_within_plan(db: Session, vo: VideoOut,
+                                  rejections: list[RejectionIn]) -> dict:
+    """校验退回指向落在**本成片所依据的计划**之内。返回"到底做没做这次校验"。
+
+    ⚠️ 三态：没有计划（``plan_id`` 为空或计划已不在库）时**不做**这项校验，
+    如实返回 ``checked=False`` 与原因 —— 不许把它写成"校验通过"。没做校验的
+    退回照样能落库（那时人给的指向无从机器核对），但结论里必须看得见这件事。
+    """
+    scope = _plan_scope(db, vo.plan_id)
+    if scope is None:
+        return {"checked": False,
+                "reason": "该成片没有关联计划（plan_id 为空或计划不在库），未做计划内指向校验",
+                "plan_id": vo.plan_id}
+
+    outside: list[str] = []
+    for r in rejections:
+        if r.shot_id is not None and str(r.shot_id) not in scope["shot_ids"]:
+            outside.append(f"{r.item}: shot_id={r.shot_id} 不在计划 {scope['plan_id']} 的镜头里")
+        if r.asset_id is not None and r.asset_id not in scope["asset_ids"]:
+            outside.append(f"{r.item}: asset_id={r.asset_id} 不在计划 {scope['plan_id']} 的素材里")
+        if r.fact_version_id is not None and str(r.fact_version_id) not in scope["fact_version_ids"]:
+            outside.append(
+                f"{r.item}: fact_version_id={r.fact_version_id} 不是计划 {scope['plan_id']} 钉住的事实版本")
+    if outside:
+        raise HTTPException(400, "INVALID_REVIEW: 退回指向不属于该计划 —— " + "；".join(outside))
+
+    return {"checked": True, "plan_id": scope["plan_id"],
+            "checked_against": {"shot_ids": sorted(scope["shot_ids"]),
+                                "asset_ids": sorted(scope["asset_ids"]),
+                                "fact_version_ids": sorted(scope["fact_version_ids"])}}
 
 
 @router.post("/renders/{video_out_id}/review")
@@ -155,13 +232,19 @@ def submit_review(video_out_id: int, payload: ReviewSubmit,
 
     ⚠️ **任一项为假却标 APPROVED 会被拒收（400）** —— 原文「关键项任何一项失败
     都退回具体镜头/事实；**不能平均打分掩盖串货或虚假承诺**」。
+    非批准决定下，每个判 False 的项还必须带至少一条**结构化退回指向**。
     """
     vo = _video_out_or_404(db, video_out_id)
+    rejections = [r.model_dump() for r in payload.rejections]
     try:
         review = qg.build_review(checks=payload.checks, decision=payload.decision,
-                                 reason=payload.reason, reviewer=payload.reviewer)
+                                 reason=payload.reason, reviewer=payload.reviewer,
+                                 rejections=rejections)
     except qg.QualityGateError as exc:
         raise HTTPException(400, f"INVALID_REVIEW: {exc}") from exc
+
+    # 形状过了再看指向落在哪：不属于本计划的退回拒收（不入库）
+    scope = _check_rejections_within_plan(db, vo, payload.rejections)
 
     vo.review_report = review.as_dict()
     db.commit()
@@ -172,4 +255,7 @@ def submit_review(video_out_id: int, payload: ReviewSubmit,
     data["verdict"] = qg.publishable_from_stored(vo.quality_report, review)
     data["review_items"] = list(qg.REVIEW_ITEMS)
     data["review_labels"] = dict(qg.REVIEW_LABELS)
+    data["review_sources"] = dict(qg.REVIEW_SOURCES)
+    # 这次退回到底有没有做过"计划内"校验，如实放在响应里（不是"校验通过"）
+    data["rejection_scope"] = scope
     return {"ok": True, "data": data}

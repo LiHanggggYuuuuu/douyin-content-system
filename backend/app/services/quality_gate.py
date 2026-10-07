@@ -1070,7 +1070,10 @@ def publishable_from_stored(stored: dict | None, review: ReviewReport | None) ->
     """
     if not stored:
         return {"status": NOT_EVALUATED, "code": None, "publishable": False,
-                "blocking_reasons": ["尚无机械必检报告"], "review": _review_view(review)}
+                "blocking_reasons": ["尚无机械必检报告"], "review": _review_view(review),
+                "failed_items": list(review.failed_items) if review is not None else [],
+                "rejections": ([r.as_dict() for r in review.rejections]
+                               if review is not None else [])}
 
     tech = stored.get("technical") or {}
     biz = stored.get("business")
@@ -1106,6 +1109,9 @@ def publishable_from_stored(stored: dict | None, review: ReviewReport | None) ->
         "publishable": (code is None) and tech_ok and biz_ok and fully and approved,
         "blocking_reasons": reasons,
         "review": _review_view(review),
+        # 人工那层的"退到了哪" —— 结论里要能直接看到，不必再去翻 review 子对象
+        "failed_items": list(review.failed_items) if review is not None else [],
+        "rejections": [r.as_dict() for r in review.rejections] if review is not None else [],
     }
 
 

@@ -40,7 +40,7 @@ from fastapi.testclient import TestClient
 
 from app import config
 from app.main import app
-from app.models import Asset, VideoOut
+from app.models import Asset, EditPlan, VideoOut
 from app.services import asset_index as ai
 from app.services import product_catalog as catalog
 from app.services import quality_gate as qg
@@ -53,7 +53,7 @@ from p22_fixtures import (  # noqa: F401  pytest 夹具需在本模块命名空�
     source,
 )
 
-_WIPE = ("video_outs", "asset_products", "assets")
+_WIPE = ("edit_plans", "video_outs", "asset_products", "assets")
 
 
 @pytest.fixture(autouse=True)
@@ -802,6 +802,101 @@ def test_post_review_404_on_an_unknown_render(client):
     resp = client.post("/api/v1/renders/999999/review",
                        json={"checks": _ALL_TRUE, "decision": "APPROVED", "reviewer": "张三"})
     assert resp.status_code == 404
+
+
+# ------------------------------------------- F2 T25：退回指向 + 计划内校验
+def _make_plan(db, *, plan_id="plan-1", shot_id="shot-1", asset_id=1,
+               fact_version_ids=("fv-1",)) -> EditPlan:
+    plan = EditPlan(
+        id=plan_id, brief_id="brief-1", brief_version=1, version=1,
+        input_hash="0" * 64, seed=0,
+        segments=[{"section_id": "s1", "shot_id": shot_id, "asset_id": asset_id,
+                   "source_in_ms": 0, "source_out_ms": 2000, "timeline_in_ms": 0,
+                   "required": True}],
+        source_refs={"template_version_id": "tv-1",
+                     "fact_version_ids": list(fact_version_ids),
+                     "objective": "只讲一个卖点"},
+        status="NEEDS_REVIEW")
+    db.add(plan)
+    db.commit()
+    db.refresh(plan)
+    return plan
+
+
+def test_post_review_return_without_a_pointer_is_rejected(db_session, client):
+    """API 层也要拦住"只写原因、没有指向"的退回（T25 原文）。"""
+    vo = _make_out(db_session, "D:/media/out.mp4")
+    resp = client.post(f"/api/v1/renders/{vo.id}/review",
+                       json={"checks": {**_ALL_TRUE, qg.REVIEW_COLOR_TRUE: False},
+                             "decision": "NEEDS_FIX", "reason": "颜色不对",
+                             "reviewer": "张三"})
+    assert resp.status_code == 400
+    assert "INVALID_REVIEW" in resp.json()["detail"]
+    assert "具体镜头/事实" in resp.json()["detail"]
+    assert vo.review_report is None
+
+
+def test_post_review_persists_rejections_and_says_no_plan_scope_check_was_done(
+        db_session, client):
+    """★ 三态：成片**没有关联计划**时，计划内指向校验**没做** —— 不许写成"校验通过"。"""
+    vo = _make_out(db_session, "D:/media/out.mp4")  # plan_id 为空
+    resp = client.post(
+        f"/api/v1/renders/{vo.id}/review",
+        json={"checks": {**_ALL_TRUE, qg.REVIEW_DISPLAY_VISIBLE: False},
+              "decision": "NEEDS_FIX", "reason": "第 2 段佩戴看不见",
+              "rejections": [{"item": qg.REVIEW_DISPLAY_VISIBLE, "shot_id": "whatever-1",
+                              "note": "手腕被袖口挡住"}],
+              "reviewer": "张三"})
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["review_report"]["decision"] == "NEEDS_FIX"
+    assert data["rejection_scope"]["checked"] is False, "没计划就必须如实说没做校验"
+    assert "plan_id" in data["rejection_scope"]["reason"] or "计划" in data["rejection_scope"]["reason"]
+    # 结论里直接看得到退到了哪
+    assert data["verdict"]["failed_items"] == [qg.REVIEW_DISPLAY_VISIBLE]
+    assert data["verdict"]["rejections"][0]["shot_id"] == "whatever-1"
+    assert data["verdict"]["rejections"][0]["label"] == "展示看得清"
+    # 复核清单的组成与来源也一并透出（界面要显示"这条从哪条规格来"）
+    assert data["review_items"] == list(qg.REVIEW_ITEMS)
+    assert data["review_sources"][qg.REVIEW_SINGLE_SELLING_POINT] == "验收矩阵 T25 预期"
+
+
+def test_post_review_accepts_a_rejection_inside_the_plan(db_session, client):
+    plan = _make_plan(db_session, plan_id="plan-in", shot_id="shot-7", asset_id=42,
+                      fact_version_ids=("fv-color",))
+    vo = _make_out(db_session, "D:/media/out.mp4", plan_id=plan.id)
+    resp = client.post(
+        f"/api/v1/renders/{vo.id}/review",
+        json={"checks": {**_ALL_TRUE, qg.REVIEW_COLOR_TRUE: False},
+              "decision": "NEEDS_FIX", "reason": "第 1 段色偏",
+              "rejections": [{"item": qg.REVIEW_COLOR_TRUE, "shot_id": "shot-7",
+                              "fact_version_id": "fv-color", "note": "实拍偏黄"}],
+              "reviewer": "张三"})
+    assert resp.status_code == 200
+    scope = resp.json()["data"]["rejection_scope"]
+    assert scope["checked"] is True and scope["plan_id"] == "plan-in"
+    assert scope["checked_against"]["shot_ids"] == ["shot-7"]
+    assert scope["checked_against"]["asset_ids"] == [42]
+    assert scope["checked_against"]["fact_version_ids"] == ["fv-color"]
+
+
+def test_post_review_400_when_a_rejection_points_outside_the_plan(db_session, client):
+    """★ 指向**不属于本计划**的镜头/事实 ⇒ 拒收（不许把退回挂到别的片上）。"""
+    plan = _make_plan(db_session, plan_id="plan-x", shot_id="shot-1", asset_id=1,
+                      fact_version_ids=("fv-1",))
+    vo = _make_out(db_session, "D:/media/out.mp4", plan_id=plan.id)
+    for bad in ({"item": qg.REVIEW_COLOR_TRUE, "shot_id": "shot-999"},
+                {"item": qg.REVIEW_COLOR_TRUE, "asset_id": 999},
+                {"item": qg.REVIEW_COLOR_TRUE, "fact_version_id": "fv-nope"}):
+        resp = client.post(
+            f"/api/v1/renders/{vo.id}/review",
+            json={"checks": {**_ALL_TRUE, qg.REVIEW_COLOR_TRUE: False},
+                  "decision": "NEEDS_FIX", "reason": "色偏",
+                  "rejections": [bad], "reviewer": "张三"})
+        assert resp.status_code == 400, bad
+        assert "不属于该计划" in resp.json()["detail"], bad
+    db_session.refresh(vo)
+    assert vo.review_report is None, "被拒收的复核不许落库"
 
 
 # ================================================================== G 真实媒体
