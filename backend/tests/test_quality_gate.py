@@ -495,6 +495,37 @@ def test_review_can_return_a_subset_when_not_approving():
     assert rep.unreviewed, "没勾的项要如实列出来"
 
 
+def test_review_checklist_is_c03_verbatim_plus_the_t25_extras():
+    """★ 复核清单的**组成**：C-03 八项逐字保留在前，T25 与 C-03 不等价的四项补在后。
+
+    两处原文（都逐字抄进断言，改措辞就变红）：
+      * 主 PRD §10 C-03：「商品/规格正确、口播自然可懂、句子完整、字幕正确、
+        展示看得清、音乐不盖人声、颜色真实、开头与后文承诺一致」
+      * 验收矩阵 T25 预期：「开头可理解、主要卖点单一、展示足以支撑口播、
+        佩戴与细节可辨、无明显色偏、字幕不挡商品、声音可听清」
+    """
+    # ① C-03 八项：**顺序与措辞逐字**（既有 ``REVIEW_ITEMS[:3]`` 依赖这个顺序）
+    assert list(qg.REVIEW_ITEMS[:8]) == [
+        qg.REVIEW_PRODUCT_MATCH, qg.REVIEW_SPEECH_NATURAL, qg.REVIEW_SENTENCE_COMPLETE,
+        qg.REVIEW_SUBTITLE_CORRECT, qg.REVIEW_DISPLAY_VISIBLE, qg.REVIEW_MUSIC_UNDER_VOICE,
+        qg.REVIEW_COLOR_TRUE, qg.REVIEW_HOOK_CONSISTENT]
+    assert [qg.REVIEW_LABELS[k] for k in qg.REVIEW_ITEMS[:8]] == [
+        "商品/规格正确", "口播自然可懂", "句子完整", "字幕正确",
+        "展示看得清", "音乐不盖人声", "颜色真实", "开头与后文承诺一致"]
+
+    # ② T25 里与 C-03 **不等价**的四项（其余三项已由上面某项承载，不重复立）
+    assert [qg.REVIEW_LABELS[k] for k in qg.REVIEW_ITEMS[8:]] == [
+        "开头能看懂", "主要卖点单一", "展示足以支撑口播", "字幕不遮挡商品"]
+    assert len(qg.REVIEW_ITEMS) == 12 and len(set(qg.REVIEW_ITEMS)) == 12
+
+    # ③ 每项都说得出出处（界面要显示"这条从哪条规格来"）
+    assert set(qg.REVIEW_SOURCES) == set(qg.REVIEW_ITEMS)
+    assert set(qg.REVIEW_LABELS) == set(qg.REVIEW_ITEMS)
+    assert qg.REVIEW_SOURCES[qg.REVIEW_HOOK_CONSISTENT] == "主PRD §10 C-03"
+    assert qg.REVIEW_SOURCES[qg.REVIEW_SUBTITLE_CLEAR_OF_PRODUCT] == "验收矩阵 T25 预期"
+    assert qg.REVIEW_SOURCES[qg.REVIEW_HOOK_UNDERSTANDABLE] == "验收矩阵 T25 预期"
+
+
 # ================================================================== E 汇总判定
 def test_verdict_is_not_publishable_while_checks_are_unjudged(monkeypatch):
     """⭐ 「没判过」≠「判过了没问题」。

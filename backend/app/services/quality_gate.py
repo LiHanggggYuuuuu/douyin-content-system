@@ -110,6 +110,7 @@ BUSINESS_LABELS = {
 # ------------------------------------------------------------------ 人工复核项
 #: 主 PRD §10 C-03「人工复核」逐条。**八项全部是必检项** ——
 #: 原文：「关键项任何一项失败都退回具体镜头/事实；不能平均打分掩盖串货或虚假承诺」。
+# ---- 来源：主 PRD §10 C-03「人工复核」（逐字核对，勿改措辞）----
 REVIEW_PRODUCT_MATCH = "product_matches_spec"
 REVIEW_SPEECH_NATURAL = "speech_natural_and_clear"
 REVIEW_SENTENCE_COMPLETE = "sentences_complete"
@@ -119,6 +120,33 @@ REVIEW_MUSIC_UNDER_VOICE = "music_not_covering_voice"
 REVIEW_COLOR_TRUE = "color_true"
 REVIEW_HOOK_CONSISTENT = "hook_consistent_with_body"
 
+# ---- 来源：04-验收用例与追踪矩阵.md §6 T25「人工内容审核」预期 ----
+#: T25 预期原文：「检查**开头可理解**、**主要卖点单一**、**展示足以支撑口播**、佩戴与
+#: 细节可辨、**无明显色偏**、**字幕不挡商品**、**声音可听清**。」
+#:
+#: 逐项与上面 C-03 八项比对，**只有下面四项不等价**，故补；其余三项**已有更严格或
+#: 同义的承载项**，不另立（避免同一件事两个勾，勾了 A 没勾 B 反而说不清）：
+#:   * 「佩戴与细节可辨」⇔ ``REVIEW_DISPLAY_VISIBLE``（可辨=看得清）
+#:   * 「无明显色偏」  ⇔ ``REVIEW_COLOR_TRUE``（色偏真值）
+#:   * 「声音可听清」  ⇔ ``REVIEW_SPEECH_NATURAL`` + ``REVIEW_MUSIC_UNDER_VOICE``
+#:
+#: ⚠️ **为什么「开头可理解」不能由 ``REVIEW_HOOK_CONSISTENT`` 顶替**：C-03 管的是
+#: 开头与后文**承诺一致**（说了卖点 A 后面必须还是 A），T25 管的是开头**本身能不能
+#: 看懂**（3 秒内观众是否知道在讲什么）。一段"承诺一致"的开头照样可以让人看不懂。
+REVIEW_HOOK_UNDERSTANDABLE = "hook_understandable"
+#: 「主要卖点单一」—— C-03 八项里没有任何一项管"卖点数量"。多卖点并列会把
+#: 视频变成参数播报，是 T25 明列的退回理由，必须单独可勾。
+REVIEW_SINGLE_SELLING_POINT = "single_selling_point"
+#: 「展示足以支撑口播」—— 与 ``REVIEW_DISPLAY_VISIBLE``（画得清不清楚）不同：
+#: 这条问的是**画面证据够不够支撑口播里的主张**（口播说"防水 50 米"，画面得有水下镜头）。
+REVIEW_EVIDENCE_SUPPORTS_VOICE = "evidence_supports_voiceover"
+#: 「字幕不挡商品」—— ``REVIEW_SUBTITLE_CORRECT`` 只管**字幕文字对不对**，
+#: 管不了**字幕盖住了商品主体**。二者失败形态不同（错别字 vs 遮挡），必须分开。
+REVIEW_SUBTITLE_CLEAR_OF_PRODUCT = "subtitle_clear_of_product"
+
+#: 复核清单 = C-03 八项（前八，顺序与原文一致） + T25 补充四项（后四）。
+#: ⚠️ **新增项一律追加在末尾** —— 既有用例用 ``REVIEW_ITEMS[:3]`` 指代 C-03 前三项，
+#: 插在中间会静默改变它们的语义。
 REVIEW_ITEMS: tuple[str, ...] = (
     REVIEW_PRODUCT_MATCH,
     REVIEW_SPEECH_NATURAL,
@@ -128,6 +156,10 @@ REVIEW_ITEMS: tuple[str, ...] = (
     REVIEW_MUSIC_UNDER_VOICE,
     REVIEW_COLOR_TRUE,
     REVIEW_HOOK_CONSISTENT,
+    REVIEW_HOOK_UNDERSTANDABLE,
+    REVIEW_SINGLE_SELLING_POINT,
+    REVIEW_EVIDENCE_SUPPORTS_VOICE,
+    REVIEW_SUBTITLE_CLEAR_OF_PRODUCT,
 )
 
 REVIEW_LABELS = {
@@ -139,6 +171,21 @@ REVIEW_LABELS = {
     REVIEW_MUSIC_UNDER_VOICE: "音乐不盖人声",
     REVIEW_COLOR_TRUE: "颜色真实",
     REVIEW_HOOK_CONSISTENT: "开头与后文承诺一致",
+    REVIEW_HOOK_UNDERSTANDABLE: "开头能看懂",
+    REVIEW_SINGLE_SELLING_POINT: "主要卖点单一",
+    REVIEW_EVIDENCE_SUPPORTS_VOICE: "展示足以支撑口播",
+    REVIEW_SUBTITLE_CLEAR_OF_PRODUCT: "字幕不遮挡商品",
+}
+
+#: 每项的中文来源标注（供界面/报告说明"这条是从哪条规格来的"）。
+REVIEW_SOURCES = {
+    **{k: "主PRD §10 C-03" for k in (
+        REVIEW_PRODUCT_MATCH, REVIEW_SPEECH_NATURAL, REVIEW_SENTENCE_COMPLETE,
+        REVIEW_SUBTITLE_CORRECT, REVIEW_DISPLAY_VISIBLE, REVIEW_MUSIC_UNDER_VOICE,
+        REVIEW_COLOR_TRUE, REVIEW_HOOK_CONSISTENT)},
+    **{k: "验收矩阵 T25 预期" for k in (
+        REVIEW_HOOK_UNDERSTANDABLE, REVIEW_SINGLE_SELLING_POINT,
+        REVIEW_EVIDENCE_SUPPORTS_VOICE, REVIEW_SUBTITLE_CLEAR_OF_PRODUCT)},
 }
 
 DECISION_APPROVED = "APPROVED"
@@ -254,7 +301,8 @@ class ReviewReport:
                 "reason": self.reason, "reviewer": self.reviewer,
                 "unreviewed": list(self.unreviewed),
                 "approved": self.approved,
-                "labels": {k: REVIEW_LABELS.get(k, k) for k in self.checks}}
+                "labels": {k: REVIEW_LABELS.get(k, k) for k in self.checks},
+                "sources": {k: REVIEW_SOURCES.get(k, "") for k in self.checks}}
 
 
 @dataclass(frozen=True)
@@ -1018,7 +1066,9 @@ __all__ = [
     "OK", "FAILED", "NOT_EVALUATED",
     "QUALITY_FAILED", "ASSET_IDENTITY_UNKNOWN", "STALE_INPUT", "MISSING_REQUIRED_SHOT",
     "TECHNICAL_CHECKS", "BUSINESS_CHECKS", "REVIEW_ITEMS", "REVIEW_DECISIONS",
-    "CHECK_LABELS", "BUSINESS_LABELS", "REVIEW_LABELS",
+    "CHECK_LABELS", "BUSINESS_LABELS", "REVIEW_LABELS", "REVIEW_SOURCES",
+    "REVIEW_HOOK_UNDERSTANDABLE", "REVIEW_SINGLE_SELLING_POINT",
+    "REVIEW_EVIDENCE_SUPPORTS_VOICE", "REVIEW_SUBTITLE_CLEAR_OF_PRODUCT",
     "DECISION_APPROVED", "DECISION_NEEDS_FIX", "DECISION_REJECTED",
     "DEFAULT_WIDTH", "DEFAULT_HEIGHT", "DEFAULT_FPS", "DEFAULT_CODEC",
     "DEFAULT_PIXEL_FORMAT", "DEFAULT_SAFE_AREA",

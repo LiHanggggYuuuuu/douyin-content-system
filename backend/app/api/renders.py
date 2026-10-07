@@ -141,7 +141,7 @@ def run_quality(video_out_id: int, payload: QualityRun | None = None,
 class ReviewSubmit(BaseModel):
     """契约 §11 ``POST /renders/{id}/review`` 的入参（检查项、决定、reason）。"""
 
-    #: 复选项：键取 ``quality_gate.REVIEW_ITEMS`` 里的八项。
+    #: 复选项：键取 ``quality_gate.REVIEW_ITEMS``（C-03 八项 + T25 补充四项）。
     checks: dict[str, bool] = Field(default_factory=dict)
     decision: str = Field(pattern="^(APPROVED|NEEDS_FIX|REJECTED)$")
     reason: str = ""
