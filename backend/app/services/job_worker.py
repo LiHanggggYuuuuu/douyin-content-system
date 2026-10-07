@@ -136,6 +136,16 @@ class JobWorker:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
+    # ----------------------------------------------------------- 可观测量
+    @property
+    def limiter(self) -> Any:
+        """资源闸门（可能为 ``None``：没有配置闸门的 worker）。
+
+        暴露成公开属性是为了让**接线**可被外部检查 ——
+        "实现了 ResourceLimiter" ≠ "worker 用上了它"。
+        """
+        return self._limiter
+
     # ----------------------------------------------------------- 单步
     def execute(self, job_id: str, owner_token: str) -> str:
         """执行一个已认领的作业，返回终态。"""

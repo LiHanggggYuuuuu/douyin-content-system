@@ -60,6 +60,18 @@ def _checks() -> list[dict]:
     ] + [_worker_check()]
 
 
+def _resources() -> dict | None:
+    """资源闸门的当前状态（T35：「资源不足暂停/失败**有说明**」）。
+
+    ⚠️ 刻意**不放进 ``checks``**：它不是"依赖探不探得到"，而是"此刻能不能开工"。
+    放进 ``checks`` 会让"内存一时紧张"把整体判成 ``degraded``，而
+    ``degraded`` 的语义是"可选依赖缺失"，两者混起来会让运维看错牌子。
+    ⇒ 单独一个顶层块，**如实说**：谁在跑、谁在排、谁被暂停、为什么；
+    没挂闸门就返回 ``None``（不编一份假的）。
+    """
+    return job_runtime.limiter_snapshot()
+
+
 def build_health() -> dict:
     checks = _checks()
     required_failed = [c for c in checks if c["required"] and not c["ok"]]
@@ -79,6 +91,7 @@ def build_health() -> dict:
         "liveness": {"alive": True},
         "readiness": {"ready": not required_failed},
         "checks": checks,
+        "resources": _resources(),
         "degraded": [c["name"] for c in optional_failed],
         "failed": [c["name"] for c in required_failed],
     }

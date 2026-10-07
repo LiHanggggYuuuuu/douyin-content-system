@@ -70,6 +70,36 @@ def reset_store() -> None:
 _store: JobStore | None = None
 
 
+# --------------------------------------------------------------- 资源闸门
+_limiter: Any = None
+
+
+def attach_limiter(limiter: Any) -> None:
+    """把进程里那个资源闸门挂上来（``None`` = 摘掉）。
+
+    为什么不像 worker 那样塞进 ``_state``：闸门的快照是**活的**
+    （可用内存每秒都在变），必须**每次读时问它**，不能注册时抓一份快照存着 ——
+    存下来的那份会以"冻结的那一刻"回答所有后续提问。
+    """
+    global _limiter
+    with _lock:
+        _limiter = limiter
+
+
+def limiter_snapshot() -> dict | None:
+    """闸门当前状态（没挂闸门 ⇒ ``None``，不编一份假的）。"""
+    with _lock:
+        limiter = _limiter
+    if limiter is None:
+        return None
+    return {"gate": limiter.snapshot(), "memory": limiter.memory_state()}
+
+
+def reset_limiter() -> None:
+    """仅供测试：摘掉已挂的闸门。"""
+    attach_limiter(None)
+
+
 def register(worker: Any, *, types: list[str], enabled_by_config: bool) -> None:
     with _lock:
         _state.update({
@@ -100,4 +130,5 @@ def snapshot() -> dict[str, Any]:
         return dict(_state)
 
 
-__all__ = ["get_store", "register", "reset_store", "snapshot", "touch", "unregister"]
+__all__ = ["attach_limiter", "get_store", "limiter_snapshot", "register",
+           "reset_limiter", "reset_store", "snapshot", "touch", "unregister"]

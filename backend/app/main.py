@@ -67,10 +67,14 @@ async def lifespan(app: FastAPI):
         logger.warning("作业执行循环**未启动**（DCC_JOB_WORKER=0）："
                        "作业只会停在 QUEUED，健康检查会把这一项标红")
     job_runtime.register(worker, types=list(handlers), enabled_by_config=enabled)
+    # T35：把资源闸门也挂到进程注册表上，好让 `/health` 能回答
+    # "为什么我的重任务一直排队"（内存暂停 / 槽位已满 / 正常在跑）。
+    job_runtime.attach_limiter(worker.limiter)
     try:
         yield
     finally:
         worker.stop()
+        job_runtime.attach_limiter(None)
         job_runtime.unregister()
 
 

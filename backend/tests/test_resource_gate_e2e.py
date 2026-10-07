@@ -137,8 +137,8 @@ def test_main_wires_a_limiter_into_the_worker(db, client_app):
     """
     worker = app.state.job_worker
     assert worker is not None
-    assert isinstance(worker._limiter, ResourceLimiter)
-    assert worker._limiter._limits == {"heavy": 1, "io": 2}
+    assert isinstance(worker.limiter, ResourceLimiter)
+    assert worker.limiter._limits == {"heavy": 1, "io": 2}
     assert (MAX_HEAVY_TASKS, MAX_IO_TASKS) == (1, 2)
 
 
@@ -158,7 +158,7 @@ def test_only_one_heavy_task_runs_while_another_thread_dispatches(db):
     —— 那才是"其余排队"对用户可见的样子。
     """
     store, probe = _store(), Probe()
-    limiter = ResourceLimiter()
+    limiter = ResourceLimiter(guard_memory=False)
     worker = JobWorker(store, {"compose": probe.handler("a"),
                                "renders": probe.handler("b")}, limiter=limiter)
 
@@ -215,7 +215,7 @@ def test_without_the_gate_two_heavy_tasks_run_concurrently(db):
 def test_at_most_two_io_tasks_run(db):
     """**最多 2 个 IO**：第三条 IO 类作业排队，前两条同时在跑。"""
     store, probe = _store(), Probe()
-    limiter = ResourceLimiter()
+    limiter = ResourceLimiter(guard_memory=False)
     names = ("probe", "sync", "metrics_import")
     worker = JobWorker(store, {n: probe.handler(n) for n in names}, limiter=limiter)
 
@@ -277,7 +277,7 @@ def test_a_gated_job_is_not_claimed_or_marked_failed(db):
     而实际上什么都没发生。
     """
     store, probe = _store(), Probe()
-    limiter = ResourceLimiter()
+    limiter = ResourceLimiter(guard_memory=False)
     worker = JobWorker(store, {"compose": probe.handler("a"),
                                "renders": probe.handler("b")}, limiter=limiter)
     store.create("compose", {"n": 1})
@@ -300,9 +300,9 @@ def test_a_gated_job_is_not_claimed_or_marked_failed(db):
 
 def test_limiter_snapshot_reports_the_gate_state(db):
     """闸门状态可被外部**观测**（正在跑几条 / 排了几条）—— 不是只写在报告里。"""
-    limiter = ResourceLimiter()
+    limiter = ResourceLimiter(guard_memory=False)
     assert limiter.snapshot() == {"heavy": {"running": 0, "queued": 0},
-                                  "io": {"running": 0, "queued": 0}}
+                                  "io": {"running": 0, "queued": 0}, "paused": {}}
     assert limiter.submit("heavy", "j1") == "RUNNING"
     assert limiter.submit("heavy", "j2") == "QUEUED"
     assert limiter.snapshot()["heavy"] == {"running": 1, "queued": 1}
