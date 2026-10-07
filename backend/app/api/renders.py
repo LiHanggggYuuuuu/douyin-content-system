@@ -59,14 +59,33 @@ def _video_out_or_404(db: Session, video_out_id: int) -> VideoOut:
     return vo
 
 
-def _quality_payload(vo: VideoOut) -> dict:
+def _quality_payload(db: Session, vo: VideoOut) -> dict:
+    """这条成片的完整可审阅视图。
+
+    除了两份报告，还带上**复核清单本身**（项 id / 中文标签 / 来源）与**该成片所依据
+    计划允许的退回指向范围** —— 界面要用它们渲染勾选位与指向候选。**清单只从后端
+    常量来**，前端不许自己写死一份：两处清单各自演化，迟早对不上。
+    """
+    scope = _plan_scope(db, vo.plan_id)
     return {
         "video_out_id": vo.id,
         "file_path": vo.file_path,
         "status": vo.status,
+        "plan_id": vo.plan_id,
         # 机械必检与人工复核**分字段返回**（原文：机械通过独立于人工内容审核）
         "quality_report": vo.quality_report,
         "review_report": vo.review_report,
+        # 复核清单 = C-03 八项 + T25 补充四项（后端单一来源）
+        "review_items": list(qg.REVIEW_ITEMS),
+        "review_labels": dict(qg.REVIEW_LABELS),
+        "review_sources": dict(qg.REVIEW_SOURCES),
+        # 计划允许的指向范围（``None`` = 这条成片没有关联计划，界面要如实说明）
+        "plan_scope": None if scope is None else {
+            "plan_id": scope["plan_id"],
+            "shot_ids": sorted(scope["shot_ids"]),
+            "asset_ids": sorted(scope["asset_ids"]),
+            "fact_version_ids": sorted(scope["fact_version_ids"]),
+        },
     }
 
 
@@ -78,7 +97,7 @@ def get_quality(video_out_id: int, db: Session = Depends(get_db)):
     两者必须能从响应里分清，否则"没判"会被读成"判过了"。
     """
     vo = _video_out_or_404(db, video_out_id)
-    return {"ok": True, "data": _quality_payload(vo)}
+    return {"ok": True, "data": _quality_payload(db, vo)}
 
 
 class QualityRun(BaseModel):
@@ -135,7 +154,7 @@ def run_quality(video_out_id: int, payload: QualityRun | None = None,
     vo.quality_report = verdict.as_dict()
     db.commit()
     db.refresh(vo)
-    return {"ok": True, "data": _quality_payload(vo)}
+    return {"ok": True, "data": _quality_payload(db, vo)}
 
 
 class RejectionIn(BaseModel):
@@ -250,12 +269,9 @@ def submit_review(video_out_id: int, payload: ReviewSubmit,
     db.commit()
     db.refresh(vo)
 
-    data = _quality_payload(vo)
+    data = _quality_payload(db, vo)
     # 能否发布 = 落盘的机械报告 + **本次**复核结论（不拿库里旧复核顶替）
     data["verdict"] = qg.publishable_from_stored(vo.quality_report, review)
-    data["review_items"] = list(qg.REVIEW_ITEMS)
-    data["review_labels"] = dict(qg.REVIEW_LABELS)
-    data["review_sources"] = dict(qg.REVIEW_SOURCES)
     # 这次退回到底有没有做过"计划内"校验，如实放在响应里（不是"校验通过"）
     data["rejection_scope"] = scope
     return {"ok": True, "data": data}

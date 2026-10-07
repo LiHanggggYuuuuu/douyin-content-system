@@ -8,6 +8,7 @@ import ErrorBoundary from "./ErrorBoundary";
 import JobCenter from "./pages/JobCenter";
 import MultimodalBreakdown from "./pages/MultimodalBreakdown";
 import ProductFacts from "./pages/ProductFacts";
+import RenderReview from "./pages/RenderReview";
 import SelectionBridge from "./pages/SelectionBridge";
 import TagWorkspace from "./pages/TagWorkspace";
 import ViralCenter from "./pages/ViralCenter";
@@ -18,6 +19,7 @@ type Page =
   | "workspace"
   | "viral"
   | "editing"
+  | "review"
   | "data"
   | "jobs"
   | "selection"
@@ -32,6 +34,7 @@ const PAGE_NAME: Record<Page, string> = {
   workspace: "打标工作台",
   viral: "爆款解析",
   editing: "智能成片",
+  review: "成片复核",
   data: "数据回流",
   jobs: "任务中心",
   selection: "选品桥",
@@ -84,6 +87,12 @@ export default function App() {
           onClick={() => setPage("editing")}
         >
           🎬 智能成片
+        </button>
+        <button
+          className={`nav-item ${page === "review" ? "active" : ""}`}
+          onClick={() => setPage("review")}
+        >
+          ✅ 成片复核
         </button>
         <button
           className={`nav-item ${page === "data" ? "active" : ""}`}
@@ -139,6 +148,8 @@ export default function App() {
             <ViralCenter />
           ) : page === "editing" ? (
             <EditingCenter />
+          ) : page === "review" ? (
+            <RenderReview />
           ) : page === "jobs" ? (
             <JobCenter />
           ) : page === "selection" ? (

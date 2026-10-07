@@ -740,6 +740,26 @@ def test_get_quality_distinguishes_never_run_from_passed(db_session, client):
     assert data["quality_report"] is None, "没跑过必须是 null，不能是空对象"
 
 
+def test_get_quality_carries_the_review_checklist_and_the_plan_scope(db_session, client):
+    """★ 界面渲染勾选位与指向候选的**唯一来源**是后端 —— 前端不许自己写死一份清单。"""
+    plan = _make_plan(db_session, plan_id="plan-ui", shot_id="shot-9", asset_id=7,
+                      fact_version_ids=("fv-9",))
+    vo = _make_out(db_session, "D:/media/out.mp4", plan_id=plan.id)
+    data = client.get(f"/api/v1/renders/{vo.id}/quality").json()["data"]
+    assert data["review_items"] == list(qg.REVIEW_ITEMS)
+    assert data["review_labels"][qg.REVIEW_SINGLE_SELLING_POINT] == "主要卖点单一"
+    assert data["review_sources"][qg.REVIEW_HOOK_UNDERSTANDABLE] == "验收矩阵 T25 预期"
+    assert data["plan_id"] == "plan-ui"
+    assert data["plan_scope"] == {"plan_id": "plan-ui", "shot_ids": ["shot-9"],
+                                  "asset_ids": [7], "fact_version_ids": ["fv-9"]}
+
+
+def test_get_quality_reports_a_missing_plan_scope_as_null(db_session, client):
+    vo = _make_out(db_session, "D:/media/out.mp4")  # 无 plan_id
+    data = client.get(f"/api/v1/renders/{vo.id}/quality").json()["data"]
+    assert data["plan_scope"] is None, "没计划就是 null（界面要如实说明），不是空对象"
+
+
 def test_quality_endpoints_404_on_an_unknown_render(client):
     assert client.get("/api/v1/renders/999999/quality").status_code == 404
     assert client.post("/api/v1/renders/999999/quality").status_code == 404
