@@ -24,6 +24,7 @@ from app.services.clock import ManualClock
 from app.services.job_handlers import (
     BREAKDOWN_STAGE,
     build_handlers,
+    handle_analysis,
     handle_breakdown,
     registered_types,
 )
@@ -106,9 +107,15 @@ def _run(store: JobStore, payload: dict):
 # ================================================================== 接线本身
 
 def test_registry_pins_the_real_handler():
-    """接线本身就是被测对象：改个名字、少注册一项，这里必须红。"""
-    assert build_handlers() == {"breakdown": handle_breakdown}
-    assert registered_types() == ["breakdown"]
+    """接线本身就是被测对象：改个名字、少注册一项，这里必须红。
+
+    ⚠️ **新增作业类型时必须显式改这里**（P8.1 加了 ``analysis``）。这不是"用例太脆"，
+    正是它该干的事：注册表是**契约面**，多一项/少一项都会改变哪些 payload 会被
+    ``SCHEMA_MISMATCH`` 挡在 ``WAITING_INPUT``，属于接线变更，必须有人为它负责。
+    """
+    assert build_handlers() == {"breakdown": handle_breakdown,
+                                "analysis": handle_analysis}
+    assert registered_types() == ["analysis", "breakdown"]
 
 
 def test_breakdown_stage_is_resumable_not_side_effect():
