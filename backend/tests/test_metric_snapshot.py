@@ -266,6 +266,11 @@ def test_window_conflict_without_priority_is_ambiguous(db_session):
     db.commit()
     status, snap = ms.select_window_snapshot(db.query(MetricSnapshot).all(), PUB, "24h")
     assert (status, snap) == (ms.AMBIGUOUS, None)
+    # 冲突样本**不得进聚合**（§8「待核对，不自动覆盖」）：按 publication **去重**后
+    # 该发布只有"一个样本位"，它处于待核对 ⇒ 整条被剔除并写明原因，而不是两条都算进去。
+    agg = ms.aggregate_window(db.query(MetricSnapshot).all(), {a.id: PUB}, "24h")
+    assert agg["n"] == 0, "同刻冲突的发布不能进样本"
+    assert agg["excluded"] == [{"publication_id": a.id, "reason": ms.AMBIGUOUS}]
 
     # 配了优先级：按优先级取（manual 在前 ⇒ 取 manual 那条）。
     status, snap = ms.select_window_snapshot(
@@ -287,7 +292,11 @@ def test_window_conflict_without_priority_is_ambiguous(db_session):
 
 
 def test_window_selection_uses_latest_effective_revision(db_session):
-    """§8：「再按 revision 取最新有效修订」⇒ 被取代的旧修订不参与。"""
+    """§8：「再按 revision 取最新有效修订」—— 两种情形都要成立。
+
+    (a) 旧修订**已标记被取代** ⇒ 它不参与；
+    (b) 两条修订**都未标记取代**（例如外部直接写入、链未闭合）⇒ 取 ``revision`` **最大**者。
+    """
     db = db_session
     a = _mk_pub(db)
     old = _mk_snapshot(db, a, cutoff=PUB + timedelta(hours=25), plays=100, likes=10,
@@ -298,6 +307,16 @@ def test_window_selection_uses_latest_effective_revision(db_session):
     db.commit()
     _, snap = ms.select_window_snapshot(db.query(MetricSnapshot).all(), PUB, "24h")
     assert snap.id == new.id and snap.revision == 2
+
+    # (b) 两条都"未标记取代"：必须取 revision 最大的那条（而不是最小的/第一条）。
+    b = _mk_pub(db, pvid="vid-B")
+    _mk_snapshot(db, b, cutoff=PUB + timedelta(hours=25), plays=1, likes=1, revision=1)
+    _mk_snapshot(db, b, cutoff=PUB + timedelta(hours=25), plays=3, likes=3, revision=3)
+    db.commit()
+    snaps_b = [s for s in db.query(MetricSnapshot).all() if s.publication_id == b.id]
+    assert len(snaps_b) == 2 and all(s.superseded_by is None for s in snaps_b)
+    _, snap_b = ms.select_window_snapshot(snaps_b, PUB, "24h")
+    assert snap_b.revision == 3 and snap_b.plays == 3
 
 
 # ================================================================ 导入幂等（§9）
