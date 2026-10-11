@@ -57,6 +57,24 @@ TABLES = (
 NOW = datetime(2026, 9, 17, 20, 0, 0)
 
 
+def _real_now() -> datetime:
+    """**真实时钟** —— 只给"打 API"的用例用（本文件里 ``# ---- API`` 那一段）。
+
+    ⚠️ 为什么必须区分（2026-10-11 实测到的缺陷，记在这里免得再犯）：
+    ``NOW`` 是**写死**的测试时钟，只适合 ``apply_retention(..., now=NOW)`` 这类
+    **显式传时钟**的纯函数用例。而 ``GET/POST /maintenance/snapshot-retention``
+    **读的是真实时钟**。API 用例若混用 ``NOW`` 造数据，就会随真实时间流逝**自己变红**：
+
+    ``test_api_respects_explicit_retention_days`` 曾用 ``NOW - 40d``（= 2026-08-08）
+    造"窗口内的旧快照"，断言 60 天窗口下 ``prune_count == 0``。但到 2026-10-11，
+    这份快照按真实时钟已是 **63 天**前 ⇒ 超出 60 天窗口 ⇒ 被删 ⇒ ``prune_count == 1``。
+    **该用例自 2026-10-07 起必然变红**，与任何功能改动无关。
+
+    结论：**造数据用哪个时钟，取决于被测代码读哪个时钟**。
+    """
+    return datetime.now()
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _ensure_schema():
     from app import bootstrap
@@ -417,8 +435,8 @@ def test_audit_rows_are_reported_as_dangling_but_not_modified():
 
 def test_api_preview_never_deletes(client):
     with SessionLocal() as db:
-        make_snapshot(db, captured_at=NOW - timedelta(days=500), items=3)
-        new = make_snapshot(db, captured_at=NOW - timedelta(days=1), items=1)
+        make_snapshot(db, captured_at=_real_now() - timedelta(days=500), items=3)
+        new = make_snapshot(db, captured_at=_real_now() - timedelta(days=1), items=1)
         set_pointer(db, new.id)
 
     resp = client.get("/api/v1/maintenance/snapshot-retention")
@@ -436,8 +454,8 @@ def test_api_preview_never_deletes(client):
 
 def test_api_prune_defaults_to_dry_run(client):
     with SessionLocal() as db:
-        make_snapshot(db, captured_at=NOW - timedelta(days=500), items=3)
-        new = make_snapshot(db, captured_at=NOW - timedelta(days=1), items=1)
+        make_snapshot(db, captured_at=_real_now() - timedelta(days=500), items=3)
+        new = make_snapshot(db, captured_at=_real_now() - timedelta(days=1), items=1)
         set_pointer(db, new.id)
 
     resp = client.post("/api/v1/maintenance/snapshot-retention/prune")
@@ -452,8 +470,8 @@ def test_api_prune_defaults_to_dry_run(client):
 
 def test_api_prune_with_dry_run_false_actually_deletes(client):
     with SessionLocal() as db:
-        make_snapshot(db, captured_at=NOW - timedelta(days=500), items=3)
-        new = make_snapshot(db, captured_at=NOW - timedelta(days=1), items=1)
+        make_snapshot(db, captured_at=_real_now() - timedelta(days=500), items=3)
+        new = make_snapshot(db, captured_at=_real_now() - timedelta(days=1), items=1)
         set_pointer(db, new.id)
 
     resp = client.post("/api/v1/maintenance/snapshot-retention/prune?dry_run=false")
@@ -470,8 +488,8 @@ def test_api_prune_with_dry_run_false_actually_deletes(client):
 
 def test_api_respects_explicit_retention_days(client):
     with SessionLocal() as db:
-        make_snapshot(db, captured_at=NOW - timedelta(days=40), items=1)
-        new = make_snapshot(db, captured_at=NOW - timedelta(days=1), items=1)
+        make_snapshot(db, captured_at=_real_now() - timedelta(days=40), items=1)
+        new = make_snapshot(db, captured_at=_real_now() - timedelta(days=1), items=1)
         set_pointer(db, new.id)
 
     # 40 天前在 60 天窗口内 → 保留
@@ -490,8 +508,8 @@ def test_api_rejects_negative_days(client):
 def test_api_prune_is_not_masked_by_http_200(client):
     """HTTP 200 不代表已删除 —— 判据是 dry_run 字段。这条与 /sync 的口径一致。"""
     with SessionLocal() as db:
-        make_snapshot(db, captured_at=NOW - timedelta(days=500), items=1)
-        new = make_snapshot(db, captured_at=NOW - timedelta(days=1), items=1)
+        make_snapshot(db, captured_at=_real_now() - timedelta(days=500), items=1)
+        new = make_snapshot(db, captured_at=_real_now() - timedelta(days=1), items=1)
         set_pointer(db, new.id)
 
     body = client.post("/api/v1/maintenance/snapshot-retention/prune").json()
@@ -503,8 +521,8 @@ def test_api_prune_is_not_masked_by_http_200(client):
 def _doomed_setup():
     """造出「有一份可删、一份必须留」的最小场景，返回两次调用的共同前置。"""
     with SessionLocal() as db:
-        make_snapshot(db, captured_at=NOW - timedelta(days=500), items=1)
-        new = make_snapshot(db, captured_at=NOW - timedelta(days=1), items=1)
+        make_snapshot(db, captured_at=_real_now() - timedelta(days=500), items=1)
+        new = make_snapshot(db, captured_at=_real_now() - timedelta(days=1), items=1)
         set_pointer(db, new.id)
 
 
