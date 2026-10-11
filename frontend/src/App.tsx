@@ -6,6 +6,7 @@ import DiscoveryPool from "./pages/DiscoveryPool";
 import EditingCenter from "./pages/EditingCenter";
 import ErrorBoundary from "./ErrorBoundary";
 import JobCenter from "./pages/JobCenter";
+import MetricsImport from "./pages/MetricsImport";
 import MultimodalBreakdown from "./pages/MultimodalBreakdown";
 import ProductFacts from "./pages/ProductFacts";
 import RenderReview from "./pages/RenderReview";
@@ -25,7 +26,8 @@ type Page =
   | "selection"
   | "products"
   | "discovery"
-  | "multimodal";
+  | "multimodal"
+  | "metrics";
 
 //: 页面名（出错提示里显示，便于一眼定位是哪张页面崩的）
 const PAGE_NAME: Record<Page, string> = {
@@ -41,6 +43,7 @@ const PAGE_NAME: Record<Page, string> = {
   products: "商品与事实",
   discovery: "自动发现与候选池",
   multimodal: "参考视频拆解",
+  metrics: "指标导入与结论",
 };
 
 export default function App() {
@@ -130,6 +133,12 @@ export default function App() {
         >
           🎞️ 参考视频拆解
         </button>
+        <button
+          className={`nav-item ${page === "metrics" ? "active" : ""}`}
+          onClick={() => setPage("metrics")}
+        >
+          📥 指标导入与结论
+        </button>
       </aside>
       <main className="main">
         {/* 页面级错误边界：某页渲染抛错时显示可读提示，而不是整页白屏。
@@ -160,6 +169,8 @@ export default function App() {
             <DiscoveryPool />
           ) : page === "multimodal" ? (
             <MultimodalBreakdown />
+          ) : page === "metrics" ? (
+            <MetricsImport />
           ) : (
             <DataCenter />
           )}
