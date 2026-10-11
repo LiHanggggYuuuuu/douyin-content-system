@@ -124,17 +124,19 @@ export default function MetricsImport() {
         </div>
         <div className="toolbar">
           <input
+            data-testid="mapping-input"
             type="text"
             value={mapping}
             onChange={(e) => setMapping(e.target.value)}
             placeholder="mapping_version（口径版本，必填）"
             style={{ minWidth: 220 }}
           />
-          <input ref={fileRef} type="file" accept=".csv,text/csv" />
-          <button className="btn sm" disabled={busy} onClick={onPreview}>
+          <input data-testid="csv-file" ref={fileRef} type="file" accept=".csv,text/csv" />
+          <button data-testid="preview-btn" className="btn sm" disabled={busy} onClick={onPreview}>
             ① 预览（不写库）
           </button>
           <button
+            data-testid="commit-btn"
             className="btn sm"
             disabled={busy || !preview || preview.status !== "PREVIEW"}
             onClick={onCommit}
@@ -145,22 +147,22 @@ export default function MetricsImport() {
 
         {preview && (
           <>
-            <div className="meta-grid" style={{ marginTop: 10 }}>
+            <div className="meta-grid" data-testid="preview-meta" style={{ marginTop: 10 }}>
               <div className="k">批 ID</div><div className="v">{preview.batch_id.slice(0, 8)}…</div>
-              <div className="k">状态</div><div className="v">{preview.status}{preview.reused ? "（复用原批）" : ""}</div>
-              <div className="k">总行</div><div className="v">{preview.total_rows ?? "—"}</div>
-              <div className="k">可导入</div><div className="v">{preview.importable_rows ?? "—"}</div>
-              <div className="k">错误行</div><div className="v">{preview.error_rows ?? 0}</div>
+              <div className="k">状态</div><div className="v" data-testid="preview-status">{preview.status}{preview.reused ? "（复用原批）" : ""}</div>
+              <div className="k">总行</div><div className="v" data-testid="preview-total-rows">{preview.total_rows ?? "—"}</div>
+              <div className="k">可导入</div><div className="v" data-testid="preview-importable-rows">{preview.importable_rows ?? "—"}</div>
+              <div className="k">错误行</div><div className="v" data-testid="preview-error-rows">{preview.error_rows ?? 0}</div>
             </div>
 
             {preview.row_errors.length > 0 && (
               <div style={{ marginTop: 10 }}>
                 <div className="section-title" style={{ fontSize: 13 }}>逐行问题（这些行不会写入）</div>
-                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+                <table data-testid="row-errors-table" style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
                   <thead><tr><th>行号</th><th>错误码</th><th>说明</th></tr></thead>
                   <tbody>
                     {preview.row_errors.map((e) => (
-                      <tr key={e.row}>
+                      <tr key={e.row} data-testid="row-error" data-row={e.row} data-code={e.code}>
                         <td>{e.row}</td>
                         <td><code>{e.code}</code></td>
                         <td>{e.message}</td>
@@ -174,11 +176,18 @@ export default function MetricsImport() {
             {preview.staged_rows.length > 0 && (
               <div style={{ marginTop: 10 }}>
                 <div className="section-title" style={{ fontSize: 13 }}>可导入行（含"提交会怎样"）</div>
-                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+                <table data-testid="staged-table" style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
                   <thead><tr><th>行号</th><th>动作</th><th>范围</th><th>来源</th><th>截止时间</th><th>流量</th></tr></thead>
                   <tbody>
                     {preview.staged_rows.map((r) => (
-                      <tr key={r.row_no}>
+                      <tr
+                        key={r.row_no}
+                        data-testid="staged-row"
+                        data-row={r.row_no}
+                        data-action={r.action || ""}
+                        data-scope={r.scope || "publication"}
+                        data-source={r.source || ""}
+                      >
                         <td>{r.row_no}</td>
                         <td>{ACTION_LABEL[r.action || ""] || r.action || "—"}</td>
                         <td>{r.scope || "publication"}</td>
@@ -193,13 +202,13 @@ export default function MetricsImport() {
             )}
 
             {preview.pending_revisions.length > 0 && (
-              <div className="hint-item" style={{ marginTop: 10 }}>
+              <div className="hint-item" data-testid="pending-revisions" data-rows={preview.pending_revisions.map((p) => p.row).join(",")} style={{ marginTop: 10 }}>
                 ⚠️ <b>待确认修订</b>：第 {preview.pending_revisions.map((p) => p.row).join("、")} 行会
                 <b>覆盖既有值</b>（旧修订与原始证据都会保留）。未确认前提交会被拒绝。
               </div>
             )}
             {preview.conflicts.length > 0 && (
-              <div className="hint-item" style={{ marginTop: 6 }}>
+              <div className="hint-item" data-testid="conflicts" data-rows={preview.conflicts.map((c) => c.row).join(",")} style={{ marginTop: 6 }}>
                 ⚠️ <b>来源冲突（等优先级）</b>：第 {preview.conflicts.map((c) => c.row).join("、")} 行所在
                 业务位已有别的来源（{preview.conflicts.map((c) => c.other_sources.join("/")).join("；")}）。
                 两条都会如实存下，<b>读取侧判「待核对」，不自动覆盖</b>。
@@ -207,19 +216,19 @@ export default function MetricsImport() {
             )}
 
             <label style={{ display: "flex", gap: 8, marginTop: 12, alignItems: "center" }}>
-              <input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
+              <input data-testid="confirm-checkbox" type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
               <span>
                 我已确认{needConfirm ? "（本批含错误行 / 待确认修订 ⇒ 必须勾选才能提交）" : "提交"}
               </span>
             </label>
             {needConfirm && !confirmed && (
-              <div className="hint-item" style={{ marginTop: 6 }}>
+              <div className="hint-item" data-testid="need-confirm-hint" style={{ marginTop: 6 }}>
                 T30：<b>未经确认不写部分正确行</b> —— 勾选前提交会被后端 409 拒绝，且一行都不会写。
               </div>
             )}
 
             {result && (
-              <div className="preview-box" style={{ marginTop: 10 }}>{result}</div>
+              <div className="preview-box" data-testid="commit-result" style={{ marginTop: 10 }}>{result}</div>
             )}
           </>
         )}
@@ -231,19 +240,19 @@ export default function MetricsImport() {
           结论面（T29：0 与 null、缺分母、流量口径、范围隔离）
         </div>
         <div className="toolbar">
-          <select value={windowKey} onChange={(e) => setWindowKey(e.target.value)}>
+          <select data-testid="window-select" value={windowKey} onChange={(e) => setWindowKey(e.target.value)}>
             {WINDOWS.map((w) => <option key={w} value={w}>{w} 窗口</option>)}
           </select>
-          <button className="btn sm" onClick={() => loadConclusions(windowKey)}>刷新</button>
+          <button data-testid="refresh-btn" className="btn sm" onClick={() => loadConclusions(windowKey)}>刷新</button>
         </div>
 
         {conc && (
           <>
-            <div className="meta-grid" style={{ marginTop: 10 }}>
-              <div className="k">样本 n</div><div className="v">{conc.cohort.n}</div>
-              <div className="k">Σ播放</div><div className="v">{conc.cohort.plays}</div>
-              <div className="k">Σ点赞</div><div className="v">{conc.cohort.likes}</div>
-              <div className="k">加权赞播比</div><div className="v">{pct(conc.cohort.like_play_ratio)}</div>
+            <div className="meta-grid" data-testid="cohort-meta" style={{ marginTop: 10 }}>
+              <div className="k">样本 n</div><div className="v" data-testid="cohort-n">{conc.cohort.n}</div>
+              <div className="k">Σ播放</div><div className="v" data-testid="cohort-plays">{conc.cohort.plays}</div>
+              <div className="k">Σ点赞</div><div className="v" data-testid="cohort-likes">{conc.cohort.likes}</div>
+              <div className="k">加权赞播比</div><div className="v" data-testid="cohort-ratio">{pct(conc.cohort.like_play_ratio)}</div>
             </div>
 
             <div className="section-title" style={{ fontSize: 13, marginTop: 12 }}>流量口径分组</div>
@@ -251,7 +260,7 @@ export default function MetricsImport() {
               <thead><tr><th>traffic_type</th><th>n</th><th>播放</th><th>点赞</th><th>赞播比</th></tr></thead>
               <tbody>
                 {Object.entries(conc.traffic_groups).map(([k, g]) => (
-                  <tr key={k}>
+                  <tr key={k} data-testid="traffic-row" data-traffic={k} data-n={g.n}>
                     <td>{k}</td><td>{g.n}</td>
                     <td>{g.plays === null ? "未知" : g.plays}</td>
                     <td>{g.likes === null ? "未知" : g.likes}</td>
@@ -261,7 +270,7 @@ export default function MetricsImport() {
               </tbody>
             </table>
             {!conc.organic_derivation.allowed && (
-              <div className="hint-item" style={{ marginTop: 6 }}>
+              <div className="hint-item" data-testid="organic-note" data-allowed={String(conc.organic_derivation.allowed)} style={{ marginTop: 6 }}>
                 organic 只来自 <code>traffic_type=organic</code> 的行（当前 {conc.organic_derivation.organic_rows} 行）；
                 <b>不由 paid/mixed 反推</b>，{conc.organic_derivation.note}
               </div>
@@ -272,7 +281,7 @@ export default function MetricsImport() {
               <thead><tr><th>指标</th><th>公式</th><th>值</th><th>状态</th><th>原因</th></tr></thead>
               <tbody>
                 {conc.metrics.map((m) => (
-                  <tr key={m.metric}>
+                  <tr key={m.metric} data-testid="metric-row" data-metric={m.metric} data-status={m.status} data-reason={m.reason || ""}>
                     <td>{m.metric}</td>
                     <td><code>{m.formula}</code></td>
                     <td>{m.value === null ? "—" : m.value.toFixed(6)}</td>
@@ -283,7 +292,15 @@ export default function MetricsImport() {
               </tbody>
             </table>
 
-            <div className="hint-item" style={{ marginTop: 10 }}>
+            <div
+              className="hint-item"
+              data-testid="scope-isolation"
+              data-publication-rows={conc.scope_isolation.publication_rows}
+              data-other-rows={conc.scope_isolation.other_scope_row_count}
+              data-allocated-to-video={String(conc.scope_isolation.allocation.allocated_to_video)}
+              data-store-paid-orders={String(conc.scope_isolation.groups.store?.paid_orders ?? "")}
+              style={{ marginTop: 10 }}
+            >
               范围隔离：publication 行 {conc.scope_isolation.publication_rows}，
               其它范围 {conc.scope_isolation.other_scope_row_count} 行
               （{Object.keys(conc.scope_isolation.groups).join("、") || "无"}）。
