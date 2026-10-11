@@ -398,12 +398,22 @@ def test_row_level_idempotency_skips_on_identical_values(db_session):
 
 
 def test_row_level_revision_on_different_values(db_session):
-    """§9：同业务键**值不同** ⇒ 新 revision，旧头 ``superseded_by`` 指向它。"""
+    """§9：同业务键**值不同** ⇒ 新 revision，旧头 ``superseded_by`` 指向它。
+
+    ⚠️ T30 之后（批 2）：这就是 §9 的「**待确认修订**」⇒ 提交必须带 ``confirmed=true``。
+    """
     db = db_session
     a = _mk_pub(db)
     _import(db, _csv([_row(a, cutoff=PUB + timedelta(hours=24), plays=1000, likes=50)]))
-    prev2, out2 = _import(
-        db, _csv([_row(a, cutoff=PUB + timedelta(hours=24), plays=1200, likes=60)]) + b"\n")
+    prev2 = ms.preview_import(
+        db, content=_csv([_row(a, cutoff=PUB + timedelta(hours=24), plays=1200, likes=60)]) + b"\n",
+        mapping_version=_MAPPING)
+    db.commit()
+    # 预览面必须**先**把"这行会覆盖既有值"标出来（T30「预览逐行指出问题」）。
+    assert [r["action"] for r in prev2["staged_rows"]] == [ms.REVISE]
+    assert prev2["pending_revisions"] and prev2["confirmation_required"] is True
+    out2 = ms.commit_batch(db, prev2["batch_id"], confirmed=True)
+    db.commit()
     assert out2["revised"] == 1 and out2["inserted"] == 0
 
     rows = db.query(MetricSnapshot).order_by(MetricSnapshot.revision).all()
@@ -417,7 +427,11 @@ def test_row_level_revision_on_different_values(db_session):
 
 # ================================================================ 逐行校验
 def test_row_errors_are_reported_and_not_written(db_session):
-    """§9：匹配不明/缺截止时间/无有效指标/负数/越界比率 —— 逐行报错，**不写**。"""
+    """§9：匹配不明/缺截止时间/无有效指标/负数/越界比率 —— 逐行报错，**不写**。
+
+    ⚠️ T30 之后（批 2）：文件里**有错误行**时，提交必须带 ``confirmed=true``，
+    否则整批拒绝（"未经确认不写部分正确行"）。本用例走的是**已确认**的路径。
+    """
     db = db_session
     a = _mk_pub(db)
     good = _row(a, cutoff=PUB + timedelta(hours=24), plays=1000, likes=50)
@@ -433,9 +447,10 @@ def test_row_errors_are_reported_and_not_written(db_session):
          "completion_rate": "1.5"},
         {**_row(a, cutoff=PUB + timedelta(hours=24), plays="", likes="")},  # 无有效指标
     ]
-    prev, out = _import(db, _csv(rows))
+    prev, out = _import(db, _csv(rows), confirmed=True)
     assert prev["total_rows"] == 6
     assert prev["importable_rows"] == 1
+    assert prev["confirmation_required"] is True, "有错误行 ⇒ 预览必须要求确认"
     codes = [e["code"] for e in prev["row_errors"]]
     assert codes == [ms.MISSING_CUTOFF, ms.UNMATCHED_PUBLICATION, ms.NEGATIVE_VALUE,
                      ms.RATE_OUT_OF_RANGE, ms.NO_VALID_METRIC]
@@ -497,7 +512,10 @@ def test_zero_and_null_are_kept_distinct(db_session):
 
 
 def test_partial_commit_records_its_scope(db_session):
-    """§9：用户确认**部分导入**后记录 ``PARTIAL`` 与范围。"""
+    """§9：用户确认**部分导入**后记录 ``PARTIAL`` 与范围。
+
+    ⚠️ T30 之后（批 2）：只提交一部分本身就是"部分导入" ⇒ 必须带 ``confirmed=true``。
+    """
     db = db_session
     a = _mk_pub(db)
     rows = [_row(a, cutoff=PUB + timedelta(hours=24), plays=1000, likes=50),
@@ -505,7 +523,8 @@ def test_partial_commit_records_its_scope(db_session):
     prev = ms.preview_import(db, content=_csv(rows), mapping_version=_MAPPING)
     db.commit()
     only_first = prev["staged_rows"][0]["row_no"]
-    out = ms.commit_batch(db, prev["batch_id"], selected_rows=[only_first])
+    out = ms.commit_batch(db, prev["batch_id"], selected_rows=[only_first],
+                          confirmed=True)
     db.commit()
     assert out["status"] == ms.BATCH_PARTIAL
     assert out["committed_rows"] == [only_first]
