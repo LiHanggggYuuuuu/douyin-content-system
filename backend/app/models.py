@@ -284,6 +284,142 @@ class Publication(Base):
     )
 
 
+# ---------------------------------------------------------------- 指标快照 / 导入批
+#: 快照的计数类指标列（非负整数，可空 ⇒ NULL=未知）
+SNAPSHOT_COUNT_COLUMNS = (
+    "plays", "likes", "comments", "shares", "favorites",
+    "product_impressions", "product_clicks", "paid_orders",
+)
+#: 快照的金额类指标列（分，非负整数，可空）
+SNAPSHOT_MONEY_COLUMNS = ("paid_revenue_fen", "refund_revenue_fen", "ad_spend_fen")
+#: 快照的比率类指标列（可空浮点，∈[0,1]）
+SNAPSHOT_RATE_COLUMNS = ("completion_rate",)
+#: 「至少一个有效指标」的判定列（契约 §9 第 2 段）
+SNAPSHOT_METRIC_COLUMNS = (
+    SNAPSHOT_COUNT_COLUMNS + SNAPSHOT_MONEY_COLUMNS + SNAPSHOT_RATE_COLUMNS
+)
+#: 契约 §8 口径常量
+SNAPSHOT_AGGREGATIONS = ("cumulative", "interval")
+SNAPSHOT_TRAFFIC_TYPES = ("organic", "paid", "mixed", "unknown")
+SNAPSHOT_SCOPES = ("publication", "product", "account", "store")
+
+
+class MetricSnapshot(Base):
+    """指标快照（契约 §3 ``metric_snapshots``；§8 口径与窗口；§9 CSV 合同）。
+
+    与旧 ``Metrics`` 的关系：**并存，不合并**。旧表的"一行"是"一次录入的累计值"，
+    没有窗口、没有截止时间、没有修订链；本表是**带口径的快照**。二者口径不同是
+    **已声明**的并存状态（见 DC-03 §2 第 8 行 / §8 第 1 条），不是遗漏。
+
+    ⚠️ **`source_cutoff_at` 是窗口计算的唯一基准**（§8「窗口计算以 source_cutoff_at
+       为准；缺截止时间的数据不得进入标准窗口比较」）。``observed_at`` 只是录入时间，
+       **不参与**分窗（T28「导入时间无影响」）。
+    ⚠️ **指标列全部可空，NULL = 未知**（§1 铁律「未知记 null 不记 0」；T29「0 与 null
+       分开」）。这与旧 ``Metrics`` 的 ``default=0`` **恰好相反**，是本表存在的理由之一。
+    """
+    __tablename__ = "metric_snapshots"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    #: 快照归属的发布。契约 §8 ``scope=publication`` 时必填；product/account/store 范围无发布。
+    publication_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    #: 与既有 ``metrics.video_out_id`` 对齐，便于按作品查快照（可空）。
+    video_out_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    scope: Mapped[str] = mapped_column(
+        String(16), default="publication", server_default="publication")
+    #: 来源标识（契约 §8「多 source 相同时按用户已配置的权威来源优先级」）。
+    source: Mapped[str] = mapped_column(String(64))
+    #: 平台原始行键（契约 §3 ``source_record_key``）—— 供原始证据回溯。
+    source_record_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    observed_at: Mapped[datetime] = mapped_column(DateTime)
+    #: 窗口计算基准（§8）。非空。
+    source_cutoff_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    period_start: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    period_end: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    #: 契约 §8 口径三元组之一。``cumulative``（累计）/``interval``（区间）。
+    aggregation: Mapped[str] = mapped_column(String(16))
+    traffic_type: Mapped[str] = mapped_column(String(16))
+    definition_version: Mapped[str] = mapped_column(String(64))
+    #: 修订号；同业务键不同值 ⇒ 新修订并存，旧行经 ``superseded_by`` 指向它。
+    revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    superseded_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    # ---- 指标（全部可空，NULL=未知）----
+    plays: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    likes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    comments: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    shares: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    favorites: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    completion_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    product_impressions: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    product_clicks: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    paid_orders: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    paid_revenue_fen: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    refund_revenue_fen: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ad_spend_fen: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    import_batch_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    #: 原始行证据（契约 §9「不同值保存 revision 和**原始证据**」）。JSON 只做证据。
+    raw: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("publication_id", "source", "source_cutoff_at", "aggregation",
+                         "definition_version", "revision",
+                         name="uq_metric_snapshots_bizkey_rev"),
+        CheckConstraint("aggregation IN ('cumulative','interval')",
+                        name="ck_metric_snapshots_aggregation"),
+        CheckConstraint("traffic_type IN ('organic','paid','mixed','unknown')",
+                        name="ck_metric_snapshots_traffic_type"),
+        CheckConstraint("scope IN ('publication','product','account','store')",
+                        name="ck_metric_snapshots_scope"),
+        CheckConstraint("revision >= 1", name="ck_metric_snapshots_revision"),
+        CheckConstraint(
+            "completion_rate IS NULL OR (completion_rate >= 0 AND completion_rate <= 1)",
+            name="ck_metric_snapshots_completion_rate"),
+        CheckConstraint(
+            " OR ".join(f"{c} IS NOT NULL" for c in SNAPSHOT_METRIC_COLUMNS),
+            name="ck_metric_snapshots_has_metric"),
+        *[CheckConstraint(f"{c} IS NULL OR {c} >= 0",
+                          name=f"ck_metric_snapshots_{c}_nonneg")
+          for c in SNAPSHOT_COUNT_COLUMNS + SNAPSHOT_MONEY_COLUMNS],
+        Index("ix_metric_snapshots_pub_cutoff", "publication_id", "source_cutoff_at"),
+    )
+
+
+class MetricImportBatch(Base):
+    """指标导入批（契约 §3 ``metric_import_batches``；§9 CSV 合同；§11 导入端点）。
+
+    批级幂等键 = ``unique(file_hash, mapping_version)`` —— §9「相同文件 hash＋
+    mapping_version 重复提交**返回原 import_batch**」。
+    """
+    __tablename__ = "metric_import_batches"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    file_hash: Mapped[str] = mapped_column(String(64))
+    mapping_version: Mapped[str] = mapped_column(String(64))
+    filename: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    #: PREVIEW（仅预览）/COMMITTED（全量提交）/PARTIAL（部分提交）/REJECTED。
+    status: Mapped[str] = mapped_column(
+        String(16), default="PREVIEW", server_default="PREVIEW")
+    total_rows: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    importable_rows: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    committed_rows: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_rows: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: 逐行问题（T30「预览逐行指出问题」）。
+    row_errors: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    #: PARTIAL 的**范围记录**（§9「用户确认部分导入后记录 PARTIAL」）。
+    partial_note: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    revision_policy: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now())
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("file_hash", "mapping_version",
+                         name="uq_metric_import_batches_file_mapping"),
+        CheckConstraint("status IN ('PREVIEW','COMMITTED','PARTIAL','REJECTED')",
+                        name="ck_metric_import_batches_status"),
+    )
+
+
 # ---------------------------------------------------------------- 归因 / 知识 / 参数
 class Analysis(Base):
     __tablename__ = "analyses"
