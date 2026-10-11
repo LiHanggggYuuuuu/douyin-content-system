@@ -82,6 +82,9 @@ NON_LEGACY_TABLES = (
     #    比红更难发现）。
     "metric_snapshots",
     "metric_import_batches",
+    # P8.1 分析运行（契约 §3 analysis_runs；**纯新增表**，不建外键、不落新列在既有表上）。
+    # ⚠️ 同一条教训：不登记就有静默造出错误形状"遗留库"的风险。
+    "analysis_runs",
 )
 
 # 兼容旧名（P1 时期的调用点）

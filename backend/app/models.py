@@ -1894,3 +1894,89 @@ class TemplateTransition(Base):
             "expected_version": self.expected_version,
             "created_at": _iso(self.created_at),
         }
+
+
+# ---------------------------------------------------------------- 分析运行（P8 / PRD §12 L-01、L-02）
+#: 一次分析运行的**样本充分性判定**（L-02 原文：「每组不足 5 个独立 Publication 只输出观察；
+#: 达到 5 条也只具备生成候选行动的资格，**不代表显著**」）。
+#:
+#: ⚠️ **枚举里刻意没有 ``SIGNIFICANT``** —— 这样"统计显著"这个结论**在代码层面就写不出来**，
+#: 而不是靠服务层一句 `if` 拦。铁律：能拦在类型/约束层的，不要只拦在 `if` 里。
+ANALYSIS_VERDICTS: tuple[str, ...] = ("NOT_EVALUATED", "OBSERVATION", "ACTION_CANDIDATE")
+
+#: 模型解释环节的四态（铁律 18：``OK``/``FAILED``/``NOT_EVALUATED``，外加"没要求解释"的 ``SKIPPED``）。
+#: 关键：**模型不可用 ≠ 分析失败** —— 数值是程序算的，分析照常产出，只是解释这一半记 ``NOT_EVALUATED``。
+MODEL_STATUSES: tuple[str, ...] = ("SKIPPED", "OK", "FAILED", "NOT_EVALUATED")
+
+
+class AnalysisRun(Base):
+    """**冻结分析数据集**的一次运行（契约 §3 ``analysis_runs``；PRD §12 L-01）。
+
+    契约原话（§3 表尾注）：**「冻结输入，重跑生成独立运行」**。这两句各有一个落点：
+
+    1. **冻结输入** ⇒ 本表不只存 ``snapshot_ids``（id 只是指针，快照被修订后就漂了），
+       还存 ``dataset`` —— 运行时**逐条固定下来的有效值**。``dataset_hash`` 是对
+       ``dataset`` 的规范化哈希 ⇒ **同输入同 hash、输入被改则 hash 变**。
+    2. **重跑生成独立运行** ⇒ ``dataset_hash`` 上**没有唯一约束**：同输入再跑一次，
+       得到**新的一行**（同一 hash），而不是覆盖旧行。历史运行**只增不改**。
+
+    ⚠️ **解释与数值分离**：``stats`` 是**程序**算的（确定性、可复算）；``model_output``
+       是模型**引用** ``stats`` 写的解释。模型不重算、不补缺失数据 —— 若模型文本里
+       出现了 ``stats`` 里没有的数值，``model_output["numeric_audit"]`` 会把它标出来，
+       运行状态退到 ``FAILED``（而不是假装没问题）。
+    """
+
+    __tablename__ = "analysis_runs"
+    __table_args__ = (
+        Index("ix_analysis_runs_dataset_hash", "dataset_hash"),
+        CheckConstraint(
+            "verdict IN ('" + "','".join(ANALYSIS_VERDICTS) + "')",
+            name="ck_analysis_runs_verdict"),
+        CheckConstraint(
+            "model_status IN ('" + "','".join(MODEL_STATUSES) + "')",
+            name="ck_analysis_runs_model_status"),
+        CheckConstraint("length(dataset_hash) = 64",
+                        name="ck_analysis_runs_dataset_hash_len"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    #: 冻结数据集哈希（sha256 hex）。同输入同值；**不唯一** —— 重跑生成独立运行。
+    dataset_hash: Mapped[str] = mapped_column(String(64))
+    #: 参与本次运行的快照 id（已排序），供回溯与「重跑生成独立运行」的对账。
+    snapshot_ids: Mapped[list] = mapped_column(JSON, default=list)
+    #: **冻结的有效值**（真正让"冻结输入"成立的那一份），逐条含业务键与指标。
+    dataset: Mapped[list] = mapped_column(JSON, default=list)
+    #: 窗口定义（名称/目标偏移/容差/区间）。
+    window: Mapped[dict] = mapped_column(JSON, default=dict)
+    #: 可比性规则（哪些维度必须相同），L-02「同商品/规格、同账号、同观察窗口…」。
+    cohort_rule: Mapped[dict] = mapped_column(JSON, default=dict)
+    #: **程序算出的**分组统计（中位数/范围/总量/有效样本数/总分子/总分母）。
+    stats: Mapped[dict] = mapped_column(JSON, default=dict)
+    #: 被剔除的样本与**原因**（L-02「剔除原因可见」）。
+    exclusions: Mapped[list] = mapped_column(JSON, default=list)
+    #: 样本充分性判定。见 ``ANALYSIS_VERDICTS``（没有 SIGNIFICANT）。
+    verdict: Mapped[str] = mapped_column(String(24), default="NOT_EVALUATED")
+    #: 模型解释（事实 / 解释假设 / 行动建议）+ 数值一致性审计。**不含任何重算结果**。
+    model_output: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    model_status: Mapped[str] = mapped_column(String(16), default="NOT_EVALUATED")
+    #: 规则版本：规则改了要能看出来（旧运行不因规则升级而被重新解释）。
+    analysis_version: Mapped[str] = mapped_column(String(32))
+    created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "dataset_hash": self.dataset_hash,
+            "snapshot_ids": list(self.snapshot_ids or []),
+            "dataset": list(self.dataset or []),
+            "window": dict(self.window or {}),
+            "cohort_rule": dict(self.cohort_rule or {}),
+            "stats": dict(self.stats or {}),
+            "exclusions": list(self.exclusions or []),
+            "verdict": self.verdict,
+            "model_output": self.model_output,
+            "model_status": self.model_status,
+            "analysis_version": self.analysis_version,
+            "created_by": self.created_by,
+            "created_at": _iso(self.created_at),
+        }
