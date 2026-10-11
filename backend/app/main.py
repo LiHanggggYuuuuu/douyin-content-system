@@ -17,6 +17,7 @@ from .api import (asset_identity as asset_identity_api,
                   edit_plans as edit_plans_api, editing as editing_api,
                   health as health_api,
                   jobs as jobs_api, maintenance as maintenance_api,
+                  metrics as metrics_api,
                   multimodal as multimodal_api,
                   products as products_api,
                   publish as publish_api, renders as renders_api,
@@ -130,6 +131,11 @@ app.include_router(renders_api.router)
 # ⚠️ 本入口**只排计划、不渲染**：缺必需段返回可审阅缺口（``NEEDS_INPUT``），
 # 不碰 ``video_outs``（渲染是后续批次、``POST /edit-plans/{id}/render``）。
 app.include_router(edit_plans_api.router)
+# P7 新增：指标快照导入与窗口分析（契约 §3 ``metric_snapshots`` / ``metric_import_batches``、
+# §8 窗口口径、§9 CSV 合同、§11 import/preview+commit）。**与旧 ``/api/publish/metrics``
+# 是两条不同口径的链路**：旧接口按作品取原始行，本模块按 ``source_cutoff_at`` 分窗、
+# 按 publication 去重、以 Σlikes/Σplays 加权；旧表旧链路**零改动**（DC-03 §8）。
+app.include_router(metrics_api.router)
 
 # 媒体文件静态访问（仅本机）
 config.MEDIA_DIR.mkdir(parents=True, exist_ok=True)

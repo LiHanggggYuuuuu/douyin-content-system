@@ -210,6 +210,8 @@ def upgrade() -> None:
             sa.Column("committed_rows", sa.Integer(), nullable=True),
             sa.Column("error_rows", sa.Integer(), nullable=True),
             sa.Column("row_errors", sa.JSON(), nullable=True),
+            #: 已归一化的**可导入行**（提交时凭此写入，不必重传文件）。
+            sa.Column("staged_rows", sa.JSON(), nullable=True),
             sa.Column("partial_note", sa.String(1024), nullable=True),
             sa.Column("revision_policy", sa.String(64), nullable=True),
             sa.Column("created_by", sa.String(64), nullable=True),

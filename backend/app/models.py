@@ -405,6 +405,9 @@ class MetricImportBatch(Base):
     error_rows: Mapped[int | None] = mapped_column(Integer, nullable=True)
     #: 逐行问题（T30「预览逐行指出问题」）。
     row_errors: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    #: 已归一化的**可导入行**：预览时算好、提交时凭此写入（契约 §11 commit **不收文件**
+    #: ⇒ 行必须随批一起留存）。
+    staged_rows: Mapped[list | None] = mapped_column(JSON, nullable=True)
     #: PARTIAL 的**范围记录**（§9「用户确认部分导入后记录 PARTIAL」）。
     partial_note: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     revision_policy: Mapped[str | None] = mapped_column(String(64), nullable=True)
