@@ -49,7 +49,8 @@ from sqlalchemy.orm import Session
 
 from ..models import (
     SNAPSHOT_COUNT_COLUMNS, SNAPSHOT_METRIC_COLUMNS, SNAPSHOT_MONEY_COLUMNS,
-    SNAPSHOT_RATE_COLUMNS, MetricImportBatch, MetricSnapshot, Publication,
+    SNAPSHOT_RATE_COLUMNS, SNAPSHOT_SCOPES, MetricImportBatch, MetricSnapshot,
+    Publication,
 )
 
 # ---------------------------------------------------------------- 错误码
@@ -71,6 +72,12 @@ BATCH_NOT_FOUND = "BATCH_NOT_FOUND"
 BATCH_ALREADY_COMMITTED = "BATCH_ALREADY_COMMITTED"
 #: 提交时 ``selected_rows`` 里有批内不存在的行号。
 ROW_NOT_IN_BATCH = "ROW_NOT_IN_BATCH"
+#: T30：文件里有错误行（或只提交一部分）却没带 ``confirmed`` ⇒ 拒绝，**不写部分正确行**。
+UNCONFIRMED_PARTIAL = "UNCONFIRMED_PARTIAL"
+#: §9「值不同 → **待确认修订**」：存在会覆盖既有值的行而用户没确认 ⇒ 拒绝。
+UNCONFIRMED_REVISION = "UNCONFIRMED_REVISION"
+#: 非 ``publication`` 范围的行却带了 ``publication_id``（§8：product/account/store 范围无发布）。
+SCOPE_PUBLICATION_MISMATCH = "SCOPE_PUBLICATION_MISMATCH"
 
 # ---------------------------------------------------------------- 窗口口径（§8 + T28）
 #: 窗口名 → (目标偏移, 容差)。容差与窗口一一对应：24h→6h、72h→12h、7d→24h（T28 逐字）。
@@ -98,11 +105,20 @@ TEMPLATE_COLUMNS: tuple[str, ...] = (
     "favorites", "completion_rate", "product_impressions", "product_clicks",
     "paid_orders", "paid_revenue_fen", "refund_revenue_fen", "ad_spend_fen",
 )
-#: 可选列（不在契约模板里，但允许出现）：来源标识 / 口径版本 / 平台 / 区间端点 / 原始键。
+#: 可选列（不在契约模板里，但允许出现）：来源标识 / 口径版本 / 平台 / 区间端点 / 原始键 /
+#: **范围**（§8 ``scope``，T29 的"店铺日订单"要靠它才能进来而不是被摊成视频订单）。
 OPTIONAL_COLUMNS: tuple[str, ...] = (
     "source", "definition_version", "platform", "period_start", "period_end",
-    "source_record_key", "observed_at",
+    "source_record_key", "observed_at", "scope", "scope_owner",
 )
+#: 契约 §8 `scope` 四值（与 `models.SNAPSHOT_SCOPES` 同源）。
+JUST_PUBLICATION = "publication"
+#: 行级判定结果的别名：预览时把"这行提交会怎样"标出来（T30「预览逐行指出问题」）。
+WILL_INSERT = INSERT
+WILL_SKIP = SKIP
+WILL_REVISE = REVISE
+#: T30：「未配置来源优先级的冲突等待处理」—— 同刻同业务键但**来源不同且数值不同**。
+SOURCE_CONFLICT = "SOURCE_CONFLICT"
 #: ``source`` 未给时的默认来源标识。
 DEFAULT_SOURCE = "platform_csv"
 #: 批状态。
@@ -236,18 +252,66 @@ def aggregate_window(
     """按 publication **去重**后做窗口聚合（T27）。返回聚合结果与**可解释的剔除清单**。
 
     ``n`` = 该窗口有有效快照的 publication 条数；不累加同一 publication 的多条快照。
+
+    ⚠️ **范围隔离**（T29「店铺订单不能分摊成视频订单」）：只吃 ``scope=publication`` 的行。
+    其余范围（product/account/store）**单独**列进 ``other_scopes`` 并写明原因 ——
+    它们是**真实存在**的数字，既不能摊进视频口径，也不许被静默丢掉。
+
+    选择逻辑与结论面（``metric_conclusion``）**共用** ``select_per_publication``，
+    保证 T27 的聚合面与 T29 的结论面**不会各算一套**。
     """
+    selected, excluded, other_rows = select_per_publication(
+        snapshots, published_at_by_publication, window, source_priority=source_priority)
+    plays = sum(s.plays for s in selected)
+    likes = sum(s.likes for s in selected)
+
+    return {
+        "window": window,
+        "n": len(selected),
+        "plays": plays,
+        "likes": likes,
+        # §8「点赞播放比 = likes/plays」⇒ **加权**（Σ/Σ），不是逐条比率的平均。
+        "like_play_ratio": (likes / plays) if plays else None,
+        "selected_snapshot_ids": [s.id for s in selected],
+        "excluded": excluded,
+        # T29：非 publication 范围的行**在这里**，明示"它们没被摊进上面"。
+        "other_scopes": [{"snapshot_id": s.id, "scope": s.scope,
+                          "reason": "SCOPE_NOT_PUBLICATION"} for s in other_rows],
+    }
+
+
+def select_per_publication(
+    snapshots: Iterable[MetricSnapshot],
+    published_at_by_publication: dict[str, datetime],
+    window: str,
+    *,
+    source_priority: Sequence[str] | None = None,
+    include_nonpositive: bool = False,
+) -> tuple[list[MetricSnapshot], list[dict], list[MetricSnapshot]]:
+    """把 ``scope=publication`` 的快照按 publication 去重后**选出**窗口快照。
+
+    返回 ``(选中的快照, 被剔除的发布, 非 publication 范围的行)`` —— 第三项给的是
+    **快照对象**（调用方要按范围汇总它），是否对外暴露由调用方决定。
+    T27 的聚合与 T29 的结论面共用这一份选择逻辑 —— 两处口径必须**同一份代码**，
+    否则数字会分叉。
+
+    ``include_nonpositive=True``（结论面用）时，"分母为 0 / 两值有缺"的行**留在选中里**：
+    结论面要靠它们把"**明确 0**"与"**未知**"分开说（T29），过早剔除就分不清了。
+    T27 的聚合侧（默认 ``False``）照旧把它们剔除并写明原因。
+    """
+    excluded: list[dict] = []
+    other_scopes: list[MetricSnapshot] = []
     grouped: dict[str, list[MetricSnapshot]] = defaultdict(list)
     for s in snapshots:
+        if (s.scope or JUST_PUBLICATION) != JUST_PUBLICATION:
+            other_scopes.append(s)
+            continue
         if s.publication_id:
             grouped[s.publication_id].append(s)
+        else:
+            excluded.append({"snapshot_id": s.id, "reason": "NO_PUBLICATION"})
 
-    n = 0
-    plays = 0
-    likes = 0
-    selected_ids: list[str] = []
-    excluded: list[dict] = []
-
+    selected: list[MetricSnapshot] = []
     for pid in sorted(grouped):
         pub_at = published_at_by_publication.get(pid)
         if pub_at is None:
@@ -255,13 +319,18 @@ def aggregate_window(
             continue
         status, snap = select_window_snapshot(grouped[pid], pub_at, window,
                                               source_priority=source_priority)
-        if status is not MISSING and status is not SELECTED:
-            excluded.append({"publication_id": pid, "reason": status})
-            continue
-        if snap is None:
+        if status == MISSING:
             excluded.append({"publication_id": pid, "reason": "MISSING_WINDOW"})
             continue
-        # §8：点赞播放比需要 plays>0 且两值同范围同截止时刻。
+        if status != SELECTED or snap is None:
+            excluded.append({"publication_id": pid, "reason": status})
+            continue
+        if include_nonpositive:
+            # 结论面：连"0 播放 / 缺一值"的窗口行也留着 —— 它们正是 0 与 null 的分界证据。
+            selected.append(snap)
+            continue
+        # §8：点赞播放比需要 plays>0 且两值同范围同截止时刻。这里**只筛"用得上"的行**，
+        # 但不过早把"缺指标"和"分母为 0"混为一谈 —— 那两种状态留给结论面分开说。
         if snap.plays is None or snap.likes is None:
             excluded.append({"publication_id": pid, "reason": "METRIC_MISSING",
                              "snapshot_id": snap.id})
@@ -270,21 +339,8 @@ def aggregate_window(
             excluded.append({"publication_id": pid, "reason": "PLAYS_NOT_POSITIVE",
                              "snapshot_id": snap.id})
             continue
-        n += 1
-        plays += snap.plays
-        likes += snap.likes
-        selected_ids.append(snap.id)
-
-    return {
-        "window": window,
-        "n": n,
-        "plays": plays,
-        "likes": likes,
-        # §8「点赞播放比 = likes/plays」⇒ **加权**（Σ/Σ），不是逐条比率的平均。
-        "like_play_ratio": (likes / plays) if plays else None,
-        "selected_snapshot_ids": selected_ids,
-        "excluded": excluded,
-    }
+        selected.append(snap)
+    return selected, excluded, other_scopes
 
 
 # ================================================================ 批级幂等（§9）
@@ -393,8 +449,35 @@ def _resolve_publication(db: Session, row: dict) -> Publication:
 
 
 def _normalize_row(db: Session, row: dict, mapping_version: str) -> dict:
-    """把一原始 CSV 行校验并归一化成一个**可导入行**（失败抛 ``MetricError``）。"""
-    pub = _resolve_publication(db, row)
+    """把一原始 CSV 行校验并归一化成一个**可导入行**（失败抛 ``MetricError``）。
+
+    §8 第 1 段的 ``scope`` 四值（publication/product/account/store）在这里落地：
+    ``publication`` 范围必须有发布（走 ``_resolve_publication``）；其余三种范围
+    **不得**带 ``publication_id``（§8「product/account/store 范围无发布」），
+    且**必须显式**给 ``source``（用它承载店铺/账号/商品的标识，本表没有 owner 列）。
+    ⇒ T29 的"一条店铺日订单"因此能进来，并在结论面**单独成组**、不被摊成视频订单。
+    """
+    scope = _cell(row, "scope") or JUST_PUBLICATION
+    if scope not in SNAPSHOT_SCOPES:
+        raise MetricError(INVALID_FIELD, f"scope 非法：{scope or '空'}",
+                          "只接受 publication/product/account/store")
+    if scope == JUST_PUBLICATION:
+        pub = _resolve_publication(db, row)
+        publication_id: str | None = pub.id
+        video_out_id: int | None = pub.render_id
+    else:
+        if _cell(row, "publication_id"):
+            raise MetricError(
+                SCOPE_PUBLICATION_MISMATCH,
+                f"scope={scope} 的行不该带 publication_id",
+                "§8：product/account/store 范围无发布；把它从这一行去掉")
+        if not _cell(row, "source"):
+            raise MetricError(
+                INVALID_FIELD,
+                f"scope={scope} 必须显式给 source",
+                "本表没有 owner 列；用 source 承载店铺/账号/商品的标识")
+        publication_id = None
+        video_out_id = None
 
     cutoff = _to_dt(row.get("source_cutoff_at"))
     if cutoff is None:
@@ -430,8 +513,10 @@ def _normalize_row(db: Session, row: dict, mapping_version: str) -> dict:
         raise MetricError(NO_VALID_METRIC, "该行没有任何有效指标", "至少给一个指标列")
 
     return {
-        "publication_id": pub.id,
-        "video_out_id": pub.render_id,
+        "publication_id": publication_id,
+        "video_out_id": video_out_id,
+        "scope": scope,
+        "scope_owner": _cell(row, "scope_owner") or None,
         "source": _cell(row, "source") or DEFAULT_SOURCE,
         "source_record_key": _cell(row, "source_record_key") or None,
         # ⚠️ 以下时间一律存 **ISO 字符串**（JSON 列装不下 datetime），提交时解析回 datetime。
@@ -449,6 +534,53 @@ def _normalize_row(db: Session, row: dict, mapping_version: str) -> dict:
     }
 
 
+def _peer_sources(db: Session, r: dict, cutoff: datetime | None) -> list[dict]:
+    """同一业务位的**其它来源**（T30「未配置来源优先级的冲突等待处理」）。
+
+    业务位 = 同一 ``scope`` + ``publication_id`` + ``source_cutoff_at`` + ``aggregation``
+    + ``definition_version``；来源不同即视为"另一条权威口径"，**不**在这里裁决谁对，
+    只把它列出来交给用户（读取侧由 ``select_window_snapshot`` 判 ``AMBIGUOUS``）。
+    """
+    q = db.query(MetricSnapshot).filter(
+        MetricSnapshot.source_cutoff_at == cutoff,
+        MetricSnapshot.aggregation == r["aggregation"],
+        MetricSnapshot.definition_version == r["definition_version"],
+        MetricSnapshot.scope == r["scope"],
+        MetricSnapshot.source != r["source"],
+        MetricSnapshot.superseded_by.is_(None))
+    if r["publication_id"] is None:
+        q = q.filter(MetricSnapshot.publication_id.is_(None))
+    else:
+        q = q.filter(MetricSnapshot.publication_id == r["publication_id"])
+    return [{"source": s.source, "snapshot_id": s.id,
+             "values": {c: getattr(s, c) for c in SNAPSHOT_METRIC_COLUMNS}}
+            for s in q.all()]
+
+
+def _annotate_row(db: Session, r: dict) -> dict:
+    """给一行标注"这一步提交会怎样"（T30 预览面）：``INSERT``/``SKIP``/``REVISE``。
+
+    ``REVISE`` 附带 ``current_head``（现在库里那条是什么）—— 这是"待确认修订"的证据面；
+    另附 ``source_conflict``（同业务位有别的来源）—— 这是"等优先级"的证据面。
+    """
+    cutoff = _to_dt(r["source_cutoff_at"])
+    action, head = decide_snapshot_action(
+        db, publication_id=r["publication_id"], source=r["source"],
+        source_cutoff_at=cutoff, aggregation=r["aggregation"],
+        definition_version=r["definition_version"], values=r["values"])
+    out = dict(r)
+    out["action"] = action
+    if action == REVISE and head is not None:
+        out["current_head"] = {
+            "snapshot_id": head.id, "revision": head.revision,
+            "values": {c: getattr(head, c) for c in SNAPSHOT_METRIC_COLUMNS},
+        }
+    peers = _peer_sources(db, r, cutoff)
+    if peers:
+        out["source_conflict"] = peers
+    return out
+
+
 def preview_import(
     db: Session, *, content: bytes, mapping_version: str,
     filename: str | None = None, created_by: str | None = None,
@@ -456,6 +588,11 @@ def preview_import(
     """§11 ``POST /metrics/import/preview``：解析 + 逐行校验，**不写业务快照**。
 
     幂等：同 ``(file_hash, mapping_version)`` 重复调用返回**同一批**（``reused=True``）。
+
+    T30 的交互面在这一步落两样东西：
+      * 每行标 ``action``（``INSERT``/``SKIP``/``REVISE``）与 ``source_conflict``（逐行指出问题）；
+      * 汇总 ``pending_revisions`` / ``conflicts`` / ``confirmation_required`` —— 后者为真时，
+        ``commit`` **必须**带 ``confirmed=true``，否则拒绝（"未经确认不写部分正确行"）。
     """
     if not mapping_version:
         raise MetricError(INVALID_FIELD, "缺 mapping_version", "口径版本必填")
@@ -475,8 +612,8 @@ def preview_import(
     for i, row in enumerate(reader, start=2):
         total += 1
         try:
-            staged.append({**_normalize_row(db, row, mapping_version),
-                           "row_no": i})
+            normalized = _normalize_row(db, row, mapping_version)
+            staged.append({**_annotate_row(db, normalized), "row_no": i})
         except MetricError as exc:
             errors.append({"row": i, "code": exc.code, "message": exc.message})
         except (ValueError, TypeError) as exc:
@@ -491,7 +628,28 @@ def preview_import(
     return _batch_view(batch, reused=False)
 
 
+def pending_revisions_of(batch: MetricImportBatch) -> list[dict]:
+    """批内**待确认修订**的行（§9「值不同 → 待确认修订」）。"""
+    return [{"row": r["row_no"], "publication_id": r.get("publication_id"),
+             "source": r.get("source"), "source_cutoff_at": r.get("source_cutoff_at"),
+             "current_head": r.get("current_head")}
+            for r in (batch.staged_rows or []) if r.get("action") == REVISE]
+
+
+def conflicts_of(batch: MetricImportBatch) -> list[dict]:
+    """批内**来源冲突**（同业务位有别的来源）的行（T30「未配置来源优先级的冲突等待处理」）。"""
+    return [{"row": r["row_no"], "source": r.get("source"),
+             "source_cutoff_at": r.get("source_cutoff_at"),
+             "other_sources": [p["source"] for p in r.get("source_conflict", [])],
+             "status": SOURCE_CONFLICT}
+            for r in (batch.staged_rows or []) if r.get("source_conflict")]
+
+
 def _batch_view(batch: MetricImportBatch, *, reused: bool) -> dict:
+    staged = batch.staged_rows or []
+    row_errors = batch.row_errors or []
+    pending = pending_revisions_of(batch)
+    conflicts = conflicts_of(batch)
     return {
         "batch_id": batch.id,
         "status": batch.status,
@@ -499,8 +657,13 @@ def _batch_view(batch: MetricImportBatch, *, reused: bool) -> dict:
         "total_rows": batch.total_rows,
         "importable_rows": batch.importable_rows,
         "error_rows": batch.error_rows,
-        "row_errors": batch.row_errors or [],
-        "staged_rows": batch.staged_rows or [],
+        "row_errors": row_errors,
+        "staged_rows": staged,
+        # T30：提交前先把"会覆盖谁""和谁冲突"摆出来，并要求显式确认。
+        "pending_revisions": pending,
+        "conflicts": conflicts,
+        "confirmation_required": bool(row_errors or pending),
+        "partial_note": batch.partial_note,
     }
 
 
@@ -514,6 +677,10 @@ def commit_batch(
 
     * 行级幂等：同业务键同值 ⇒ ``SKIP``；不同值 ⇒ ``REVISE``（新 ``revision``，
       旧头 ``superseded_by`` 指向新行）。
+    * **确认门槛**（T30 逐字「未经确认不写部分正确行」）：``confirmed=False`` 时，
+      只要**文件里有错误行**、**只提交一部分**、或**存在待确认修订**，就拒绝
+      （分别是 ``UNCONFIRMED_PARTIAL`` / ``UNCONFIRMED_PARTIAL`` / ``UNCONFIRMED_REVISION``），
+      **不静默写入任何一行**。
     * 结果状态：全部行写入 ⇒ ``COMMITTED``；只写入一部分 ⇒ ``PARTIAL``（并记范围）；
       一行都没写入 ⇒ ``REJECTED``。
     """
@@ -525,7 +692,8 @@ def commit_batch(
                           f"导入批已是终态：{batch.status}",
                           "同文件同映射重复提交应复用原批，而不是再提交一次")
 
-    staged = list(batch.staged_rows or [])
+    all_staged = list(batch.staged_rows or [])
+    staged = list(all_staged)
     if selected_rows is not None:
         wanted = set(int(r) for r in selected_rows)
         known = {r["row_no"] for r in staged}
@@ -536,8 +704,8 @@ def commit_batch(
                               "只能提交预览里列出的可导入行")
         staged = [r for r in staged if r["row_no"] in wanted]
 
-    inserted = skipped = revised = 0
-    committed_row_nos: list[int] = []
+    # ---- 先算每行会怎样（判定与写库用同一份结果，避免"判一次写一次"错位）
+    planned: list[tuple[dict, str, MetricSnapshot | None]] = []
     for r in staged:
         # ⚠️ staged_rows 里 ``source_cutoff_at`` 是 ISO **字符串**（JSON 列）⇒
         #    必须先解析回 ``datetime`` 再查库，否则与 datetime 列比较恒不等，
@@ -547,6 +715,30 @@ def commit_batch(
             db, publication_id=r["publication_id"], source=r["source"],
             source_cutoff_at=cutoff, aggregation=r["aggregation"],
             definition_version=r["definition_version"], values=r["values"])
+        planned.append((r, action, head))
+
+    # ---- T30 确认门槛：未经确认，**一行都不写**
+    if not confirmed:
+        if batch.error_rows:
+            raise MetricError(
+                UNCONFIRMED_PARTIAL,
+                f"文件里有 {batch.error_rows} 行错误，未经确认不得写入其余正确行",
+                "先修复并重新导入，或带 confirmed=true 明确接受部分导入")
+        if len(staged) < len(all_staged):
+            raise MetricError(
+                UNCONFIRMED_PARTIAL,
+                f"只选中 {len(staged)}/{len(all_staged)} 行，未经确认不得部分写入",
+                "带 confirmed=true 明确接受部分导入，并给出范围说明")
+        revising = [r["row_no"] for r, a, _ in planned if a is REVISE]
+        if revising:
+            raise MetricError(
+                UNCONFIRMED_REVISION,
+                f"以下行会覆盖既有值（待确认修订）：{sorted(revising)}",
+                "带 confirmed=true 确认修订；原始证据与旧修订都会保留")
+
+    inserted = skipped = revised = 0
+    committed_row_nos: list[int] = []
+    for r, action, head in planned:
         if action is SKIP:
             skipped += 1
             committed_row_nos.append(r["row_no"])
@@ -555,7 +747,7 @@ def commit_batch(
         # staged_rows 里的时间是 ISO 字符串（JSON 列）⇒ 这里解析回 datetime。
         snap = MetricSnapshot(
             id=str(uuid.uuid4()), publication_id=r["publication_id"],
-            video_out_id=r.get("video_out_id"), scope="publication",
+            video_out_id=r.get("video_out_id"), scope=r.get("scope", JUST_PUBLICATION),
             source=r["source"], source_record_key=r.get("source_record_key"),
             observed_at=_to_dt(r["observed_at"]),
             source_cutoff_at=_to_dt(r["source_cutoff_at"]),
@@ -563,7 +755,9 @@ def commit_batch(
             period_end=_to_dt(r.get("period_end")),
             aggregation=r["aggregation"], traffic_type=r["traffic_type"],
             definition_version=r["definition_version"], revision=revision,
-            import_batch_id=batch.id, raw=r.get("raw"),
+            import_batch_id=batch.id,
+            # scope_owner 没有独立列 ⇒ 进 raw（它只是**证据**，不是聚合键）。
+            raw={**(r.get("raw") or {}), "_scope_owner": r.get("scope_owner")},
             created_at=datetime.now(), **r["values"])
         db.add(snap)
         if action is REVISE:
@@ -576,12 +770,13 @@ def commit_batch(
     # 状态判定：全量 / 部分 / 全不写（T30 的 PARTIAL 范围记录在此落点）。
     if not staged:
         batch.status = BATCH_REJECTED
-    elif len(staged) == len(batch.staged_rows or []) and not (batch.row_errors or []):
+    elif len(staged) == len(all_staged) and not (batch.row_errors or []):
         batch.status = BATCH_COMMITTED
     else:
         batch.status = BATCH_PARTIAL
         batch.partial_note = partial_note or (
-            f"提交行 {sorted(committed_row_nos)}；批内共 {len(batch.staged_rows or [])} 可导入行")
+            f"提交行 {sorted(committed_row_nos)}；批内共 {len(all_staged)} 可导入行"
+            + (f"、{batch.error_rows} 错误行未写入" if batch.error_rows else ""))
     batch.committed_rows = len(staged)
     batch.revision_policy = revision_policy
     batch.confirmed_at = datetime.now()
@@ -590,4 +785,5 @@ def commit_batch(
         "batch_id": batch.id, "status": batch.status,
         "inserted": inserted, "skipped": skipped, "revised": revised,
         "committed_rows": committed_row_nos, "partial_note": batch.partial_note,
+        "unwritten_error_rows": batch.error_rows or 0,
     }
