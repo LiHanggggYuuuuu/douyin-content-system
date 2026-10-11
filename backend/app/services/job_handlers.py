@@ -37,6 +37,10 @@ logger = logging.getLogger(__name__)
 #: 只写本库，是幂等的，崩溃后可以放心重跑（这正是它能自动恢复的前提）。
 BREAKDOWN_STAGE = "breakdown"
 
+#: 分析作业的阶段名（P8.1 / T31）。与拆解同理：只读快照、只写本库的 ``analysis_runs``，
+#: 幂等可重跑 —— 契约 §3「重跑生成独立运行」说的就是"重跑是允许的、且会留下新的一行"。
+ANALYSIS_STAGE = "analysis"
+
 
 class WorkerLost(Exception):
     """租约已被别人接管，handler 必须立刻停止推进。
@@ -135,11 +139,74 @@ def handle_breakdown(ctx: JobContext) -> None:
     })
 
 
+def handle_analysis(ctx: JobContext) -> None:
+    """分析运行（P8.1 / T31，PRD §12 L-01/L-02）。
+
+    与拆解**同一条纪律**：payload 里只放"要做什么"（哪些发布、哪个窗口、可比性规则），
+    **不放任何算好的数字**。数字一律由 ``analysis_run.run_analysis`` 从快照现读现算 ——
+    否则"冻结输入"就成了一句空话（payload 里的数字可以来自任何地方）。
+
+    ⚠️ 模型解释**失败不算作业失败**：数值是程序算的，解释缺席只让
+    ``model_status`` 落 ``NOT_EVALUATED``，运行与判定照常产出（铁律 18 的精神：
+    ``NOT_EVALUATED`` 是结论，不是错误）。
+    """
+    payload = ctx.input_payload or {}
+    publication_ids = list(payload.get("publication_ids") or [])
+    window = payload.get("window")
+    if not publication_ids or not window:
+        raise JobFailure("SCHEMA_MISMATCH",
+                         "作业参数缺少 publication_ids 或 window，无法确定分析对象")
+
+    cohort_rule = payload.get("cohort_rule") or {}
+    created_by = payload.get("created_by")
+    with_explanation = bool(payload.get("with_explanation", True))
+
+    if not ctx.heartbeat():
+        raise WorkerLost("租约已被接管（分析开始前）")
+
+    ctx.begin(ANALYSIS_STAGE, ctx.input_hash)
+
+    from ..database import SessionLocal
+    from . import analysis_run as AR
+
+    with SessionLocal() as db:
+        try:
+            run = AR.run_analysis(
+                db, publication_ids=publication_ids, window=window,
+                cohort_rule=cohort_rule, created_by=created_by,
+                with_explanation=with_explanation)
+        except AR.AnalysisError as exc:
+            # 入参问题 ⇒ 交人工，不重试（重试一百次也不会变好）。
+            raise JobFailure("SCHEMA_MISMATCH", f"{exc.code}: {exc.message}") from exc
+        summary = {
+            "run_id": run.id,
+            "verdict": run.verdict,
+            "model_status": run.model_status,
+            "dataset_hash": run.dataset_hash,
+            "primary_n": (run.stats or {}).get("primary_n"),
+            "group_count": len((run.stats or {}).get("groups") or []),
+            "exclusion_count": len(run.exclusions or []),
+        }
+
+    if not ctx.commit(ANALYSIS_STAGE, ctx.input_hash, []):
+        logger.warning("分析完成但阶段提交被拒（已失去所有权）| job=%s", ctx.job_id)
+        return
+
+    ctx.store.record_summary(ctx.job_id, ctx.owner_token, {
+        "result": summary,
+        "input": {"publication_ids": publication_ids, "window": window,
+                  "cohort_rule": cohort_rule,
+                  "with_explanation": with_explanation},
+        "note": "产物是数据库行（analysis_runs），不是文件；"
+                "用 run_id 去 GET /api/v1/analyses/{id} 看分组统计与剔除原因",
+    })
+
+
 def build_handlers() -> dict[str, Handler]:
     """作业类型 → handler。**新增作业类型必须在这里登记**，否则会被判
     `SCHEMA_MISMATCH` 进 `WAITING_INPUT`（这是刻意的：宁可要一次人工确认，
     也不要一个"没人会执行"的类型在队列里排队到天荒地老）。"""
-    return {BREAKDOWN_STAGE: handle_breakdown}
+    return {BREAKDOWN_STAGE: handle_breakdown, ANALYSIS_STAGE: handle_analysis}
 
 
 def registered_types() -> list[str]:
@@ -147,9 +214,11 @@ def registered_types() -> list[str]:
 
 
 __all__ = [
+    "ANALYSIS_STAGE",
     "BREAKDOWN_STAGE",
     "WorkerLost",
     "build_handlers",
+    "handle_analysis",
     "handle_breakdown",
     "registered_types",
 ]

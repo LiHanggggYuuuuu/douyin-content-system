@@ -9,7 +9,8 @@ from fastapi.staticfiles import StaticFiles
 
 from . import bootstrap, config
 from .logging_config import setup_logging
-from .api import (asset_identity as asset_identity_api,
+from .api import (analyses as analyses_api,
+                  asset_identity as asset_identity_api,
                   asset_shots as asset_shots_api,
                   assets as assets_api, attribution as attribution_api,
                   content_briefs as content_briefs_api,
@@ -136,6 +137,10 @@ app.include_router(edit_plans_api.router)
 # 是两条不同口径的链路**：旧接口按作品取原始行，本模块按 ``source_cutoff_at`` 分窗、
 # 按 publication 去重、以 Σlikes/Σplays 加权；旧表旧链路**零改动**（DC-03 §8）。
 app.include_router(metrics_api.router)
+# P8 新增：分析运行（契约 §11 ``POST /analyses`` → 返回 job；§3 ``analysis_runs``；
+# PRD §12 L-01/L-02）。**程序算数、模型只解释**：数字来自 ``analysis_run`` 的确定性统计，
+# 模型的文本要过"数值一致性审计"与"越权表述护栏"两道检查。
+app.include_router(analyses_api.router)
 
 # 媒体文件静态访问（仅本机）
 config.MEDIA_DIR.mkdir(parents=True, exist_ok=True)
