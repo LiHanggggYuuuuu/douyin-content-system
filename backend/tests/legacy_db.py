@@ -75,6 +75,13 @@ NON_LEGACY_TABLES = (
     # P6.4 发布记录（纯新增表，外键指向 video_outs；无新列落在既有表上，
     # 唯一例外是 metrics.publication_id —— 它记在 LEGACY_MISSING_COLUMNS 里）
     "publications",
+    # P7.1 指标快照与导入批（契约 §3/§8/§9；纯新增两表，**互不建外键**，
+    # 与 publications 之间也**不建外键** ⇒ 删除顺序无约束）。
+    # ⚠️ 遗留库（生产库 2026-10-11 实测）里这两张表**不存在** ⇒ 必须在此登记，
+    #    否则本模块的自校验会失败（那正是它存在的意义：静默造出形状错误的"遗留库"
+    #    比红更难发现）。
+    "metric_snapshots",
+    "metric_import_batches",
 )
 
 # 兼容旧名（P1 时期的调用点）
