@@ -27,6 +27,7 @@ from .api import (analyses as analyses_api,
                   selection as selection_api,
                   selection_feedback as selection_feedback_api,
                   content_evidence as content_evidence_api,
+                  handover as handover_api,
                   tags as tags_api, tasks as tasks_api,
                   trace as trace_api, viral as viral_api)
 from .database import SessionLocal, engine
@@ -166,6 +167,11 @@ app.include_router(content_evidence_api.router)
 # 验收 T36）。**只有 GET**，整条链只读重建 —— 追溯一旦能写，它就不再是证据。
 # 断链进 ``broken`` 不补；"未到货/未发布/窗口未成熟"进 ``waiting``，不是失败（手册 §13）。
 app.include_router(trace_api.router)
+
+# P9.2 新增：未完成项移交件（T36 预期「列出明确未完成项，不颁发端到端通过」）。
+# **只有 GET**，内部只调追溯。verdict 的封闭集合里**没有 PASS** ——
+# 清单空了也只到 READY_FOR_ACCEPTANCE（可交业主逐项验收），不等于通过。
+app.include_router(handover_api.router)
 
 # 媒体文件静态访问（仅本机）
 config.MEDIA_DIR.mkdir(parents=True, exist_ok=True)

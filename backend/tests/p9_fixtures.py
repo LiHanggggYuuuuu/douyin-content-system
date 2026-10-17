@@ -184,12 +184,14 @@ def build_chain(db, tmp_path, *, srid: str | None = None, plays: int = 1000,
                 likes: int = 50, feedback_status: str = "RECEIPT_IMPORTED",
                 n_shots: int = 2, publish: bool = True,
                 snapshot: bool = True, analysis: bool = True,
-                feedback: bool = True, arrived: bool = True) -> dict[str, Any]:
+                feedback: bool = True, arrived: bool = True,
+                name: str = "示例项链") -> dict[str, Any]:
     """一条**完整**的链（可逐段截断，用于造"等待 / 断链"）。
 
     顺序：商品 → 事实 → 任务书 → 素材/镜头 → 计划 → 成片 → 发布 → 快照 → 分析 → 反馈。
+    ``name`` 只影响商品名（真链路脚本要造多个商品时便于区分）。
     """
-    product, variant = seed_product(db, arrived=arrived)
+    product, variant = seed_product(db, name=name, arrived=arrived)
     srid = link_source(db, product, srid)
     brief = make_brief(db, variant)
 
