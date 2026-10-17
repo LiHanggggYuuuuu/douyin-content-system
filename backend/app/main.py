@@ -17,7 +17,9 @@ from .api import (analyses as analyses_api,
                   discovery as discovery_api,
                   edit_plans as edit_plans_api, editing as editing_api,
                   health as health_api,
-                  jobs as jobs_api, maintenance as maintenance_api,
+                  jobs as jobs_api,
+                  knowledge_strategy as knowledge_strategy_api,
+                  maintenance as maintenance_api,
                   metrics as metrics_api,
                   multimodal as multimodal_api,
                   products as products_api,
@@ -141,6 +143,11 @@ app.include_router(metrics_api.router)
 # PRD §12 L-01/L-02）。**程序算数、模型只解释**：数字来自 ``analysis_run`` 的确定性统计，
 # 模型的文本要过"数值一致性审计"与"越权表述护栏"两道检查。
 app.include_router(analyses_api.router)
+# P8 新增：知识与策略生命周期（契约 §11 ``/knowledge/{id}/transition``、
+# ``/strategies/{id}/activate``、``/strategies/rollback``；§3 ``knowledge_versions`` /
+# ``strategy_versions``；PRD §12 L-03）。**候选不写生效参数**：生效参数只来自唯一的
+# ACTIVE 策略版本（``effective_parameters``），DRAFT/TRIAL 结构上进不来。
+app.include_router(knowledge_strategy_api.router)
 
 # 媒体文件静态访问（仅本机）
 config.MEDIA_DIR.mkdir(parents=True, exist_ok=True)

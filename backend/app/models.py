@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import (
     Boolean, CheckConstraint, DateTime, Float, ForeignKey, Index, Integer, JSON,
-    String, Text, UniqueConstraint, func,
+    String, Text, UniqueConstraint, func, text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -1978,5 +1978,215 @@ class AnalysisRun(Base):
             "model_status": self.model_status,
             "analysis_version": self.analysis_version,
             "created_by": self.created_by,
+            "created_at": _iso(self.created_at),
+        }
+
+
+# ---------------------------------------------------------------- 知识与策略（P8.2 / T32，主 PRD §12 L-03）
+#: 知识状态机（**L-03 原文**）：``DRAFT（候选）→TRIAL（试验）→ACTIVE（启用）→RETIRED（停用）``。
+KNOWLEDGE_STATUSES: tuple[str, ...] = ("DRAFT", "TRIAL", "ACTIVE", "RETIRED")
+
+#: **允许的迁移方向只在这一处定义**，别处不得再判一次（两份判断迟早会分叉）。
+#: ⚠️ 刻意**没有反向边**（``TRIAL→DRAFT`` / ``ACTIVE→TRIAL``）：L-03 只给了单向链，
+#: 多写一条就等于替业主发明规则。要"回到上一版"请**新建版本**，或先 ``RETIRED``。
+KNOWLEDGE_TRANSITIONS: dict[str, tuple[str, ...]] = {
+    "DRAFT": ("TRIAL", "RETIRED"),
+    "TRIAL": ("ACTIVE", "RETIRED"),
+    "ACTIVE": ("RETIRED",),
+    "RETIRED": (),
+}
+
+#: 需要**人工批准**的目标状态 —— L-03「**人工确认**开启试验时限定…」。
+#: DRAFT→* 是"提出来"，TRIAL/ACTIVE 是"被批准"，所以必须有 actor 落痕。
+KNOWLEDGE_HUMAN_APPROVAL_REQUIRED: tuple[str, ...] = ("TRIAL", "ACTIVE")
+
+#: TRIAL 最多影响的新内容计划比例（L-03「**最多影响20%的新内容计划**」）。
+#: ⚠️ 配额一律 **floor**（见 ``strategy.trial_quota``）：少量计划时向上取整会**直接突破配额**
+#: ——1 个计划取整成 1 就是 100%。
+TRIAL_MAX_SHARE: float = 0.20
+
+#: ``strategy_versions.status`` 取值。**同一时刻最多一行 ACTIVE**（由部分唯一索引兜住）。
+STRATEGY_STATUSES: tuple[str, ...] = ("INACTIVE", "ACTIVE", "RETIRED")
+
+#: 审计流水（``lifecycle_transitions``）的条目类型。
+LIFECYCLE_KINDS: tuple[str, ...] = ("transition", "trial_allocation", "conflict_todo")
+
+
+class KnowledgeVersion(Base):
+    """知识版本（契约 §3 ``knowledge_versions``；主 PRD §12 L-03；验收 **T32**）。
+
+    契约原文行：
+
+        | knowledge_versions | id,family_id,version,status,scope,evidence,action,review_at,locked
+          | **候选不写生效策略** |
+
+    契约给的八列**全部落成同名列**；实施者新增的列见迁移报告（逐项说明映射）。
+
+    三条不变量由**数据库**兜住，而不是只在服务层写 ``if``：
+
+    1. ``UNIQUE(family_id, version)`` —— 版本**不可变**：同一族同一版号只能有一行。
+       改结论必须**新建版本**（"旧的仍可解析"）。
+    2. ``ck_knowledge_versions_trial_scope`` —— ``status='TRIAL'`` 时 ``scope_keys > 0``。
+       L-03「人工确认开启试验时**限定**商品/品类/账号/模板版本、适用流量与窗口」：
+       没有 scope 的试用等于"没有边界地生效"，必须在**写库那一刻**就拒绝。
+       （可移植性：PG 的 ``json`` 类型没有 ``=``／``<>`` 运算符，所以**不能**写
+       ``scope <> '{}'``。改用一个显式计数的整数列 ``scope_keys``，两边都能判。）
+    3. ``ck_knowledge_versions_status`` —— 取值域。
+    """
+
+    __tablename__ = "knowledge_versions"
+    __table_args__ = (
+        UniqueConstraint("family_id", "version",
+                         name="uq_knowledge_versions_family_version"),
+        Index("ix_knowledge_versions_family", "family_id", "version"),
+        CheckConstraint("status IN ('" + "','".join(KNOWLEDGE_STATUSES) + "')",
+                        name="ck_knowledge_versions_status"),
+        CheckConstraint("version > 0", name="ck_knowledge_versions_version_positive"),
+        CheckConstraint("scope_keys >= 0", name="ck_knowledge_versions_scope_keys"),
+        CheckConstraint("status <> 'TRIAL' OR scope_keys > 0",
+                        name="ck_knowledge_versions_trial_scope"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    #: 同一条知识的**版本族**。版本号在族内递增；族名本身**不作内容键**
+    #: （与 §3 ``template_families`` 那条"名称可改，不能作唯一内容键"同一纪律）。
+    family_id: Mapped[str] = mapped_column(String(36), index=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    #: 状态机当前状态。见 ``KNOWLEDGE_STATUSES`` / ``KNOWLEDGE_TRANSITIONS``。
+    status: Mapped[str] = mapped_column(String(16), default="DRAFT", index=True)
+    #: 适用边界：``{products|category|account_ids|template_version_ids|traffic_types|window}``。
+    #: TRIAL/ACTIVE 必须有（见上面的 CHECK）。
+    scope: Mapped[dict] = mapped_column(JSON, default=dict)
+    #: ``scope`` 的键个数（**写库时由服务算好**）。存在的唯一理由是让上面那条 CHECK 可移植。
+    scope_keys: Mapped[int] = mapped_column(Integer, default=0)
+    #: 结论与证据：``{conclusion, metric, n, analysis_run_ids, limitations, conflicts}``。
+    evidence: Mapped[dict] = mapped_column(JSON, default=dict)
+    #: 下一步动作与成败判据：``{recommendation, target, direction, success_criteria,
+    #: failure_criteria, next_action}``。``target`` + ``direction`` 是**冲突判据**的两项。
+    action: Mapped[dict] = mapped_column(JSON, default=dict)
+    #: 复查时间（L-03「初始复查周期30天」「到期标记待复核」）。
+    review_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    #: 人工锁定：锁上之后**自动流程不得改它**（L-03「人工锁定」）。
+    locked: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "family_id": self.family_id, "version": self.version,
+            "status": self.status, "scope": dict(self.scope or {}),
+            "scope_keys": self.scope_keys,
+            "evidence": dict(self.evidence or {}),
+            "action": dict(self.action or {}),
+            "review_at": _iso(self.review_at), "locked": bool(self.locked),
+            "created_by": self.created_by, "created_at": _iso(self.created_at),
+        }
+
+
+class StrategyVersion(Base):
+    """策略版本（契约 §3 ``strategy_versions``；主 PRD §12 L-03；验收 **T32**）。
+
+    契约原文行：
+
+        | strategy_versions | id,parent_id,knowledge_version_ids,parameters,activated_by,activated_at
+          | **启用/回滚留审计** |
+
+    ``status`` / ``created_by`` 是实施者新增列（契约要求"逐项说明映射"）：契约只给
+    "启用/回滚留审计"，而"**当前生效的是哪一版**"必须能查到 —— 否则 ``expected_current_id``
+    这个乐观锁无从校验。
+
+    ⚠️ **同一时刻最多一行 ``ACTIVE``**：用**部分唯一索引**（``WHERE status='ACTIVE'``）
+    在**数据库**层兜住。"原子切版本"如果只靠服务层先关旧再开新的两句话，中间失败就会留下
+    **两个 ACTIVE**，而那时任何读参数的地方都会拿到不确定的结果。
+
+    ⚠️ ``activated_by`` / ``activated_at`` 是**历史事实**：一旦启用过就永久保留，
+    停用/被切走时**不清空**（清了就等于"没人启用过"，审计链断掉）。所以下面那条 CHECK
+    只要求单向蕴含 ``ACTIVE ⇒ 有启用人``。
+    """
+
+    __tablename__ = "strategy_versions"
+    __table_args__ = (
+        UniqueConstraint("version", name="uq_strategy_versions_version"),
+        #: 至多一行 ACTIVE —— 部分唯一索引（SQLite 3.8+ / PG 都支持）。
+        Index("uq_strategy_versions_single_active", "status", unique=True,
+              sqlite_where=text("status = 'ACTIVE'"),
+              postgresql_where=text("status = 'ACTIVE'")),
+        CheckConstraint("status IN ('" + "','".join(STRATEGY_STATUSES) + "')",
+                        name="ck_strategy_versions_status"),
+        CheckConstraint("version > 0", name="ck_strategy_versions_version_positive"),
+        CheckConstraint("status <> 'ACTIVE' OR activated_by IS NOT NULL",
+                        name="ck_strategy_versions_active_actor"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    #: 演进链上的上一版（首版为 NULL）。回滚**不删也不改**这条链。
+    parent_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    #: 单调递增的版本号（回滚端点按它指定目标；乐观锁 ``expected_version`` 也用它）。
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    #: 本策略**依据的知识版本**（只允许引用 ACTIVE 的，见 ``strategy.activate``）。
+    knowledge_version_ids: Mapped[list] = mapped_column(JSON, default=list)
+    #: 策略参数：排序 / 推荐模板 / 提示。**生效参数的唯一来源就是它**。
+    parameters: Mapped[dict] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(16), default="INACTIVE", index=True)
+    activated_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    activated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "parent_id": self.parent_id, "version": self.version,
+            "knowledge_version_ids": list(self.knowledge_version_ids or []),
+            "parameters": dict(self.parameters or {}),
+            "status": self.status,
+            "activated_by": self.activated_by,
+            "activated_at": _iso(self.activated_at),
+            "created_by": self.created_by, "created_at": _iso(self.created_at),
+        }
+
+
+class LifecycleTransition(Base):
+    """知识/策略的**追加式**审计流水（契约 §3 未单列；映射说明见迁移报告）。
+
+    为什么需要它：契约 §3 对这两张表的表尾注分别是「**候选不写生效策略**」与
+    「**启用/回滚留审计**」，而 T32 要求「批准、版本、作用域、操作者和回滚**均可追溯**」。
+    追溯需要一个 **append-only** 的落点 —— 既有 ``template_transitions`` 就是同一先例。
+
+    本表**只留痕、不做业务判断**：谁、什么时候、把哪一版、从什么状态、改成什么状态、
+    为什么、当时看到的版本号是多少。``payload`` 放结构化补充（配额计算、回滚目标、
+    冲突指向），这样"为什么被拒"也能事后回答。
+    """
+
+    __tablename__ = "lifecycle_transitions"
+    __table_args__ = (
+        Index("ix_lifecycle_transitions_entity", "entity_type", "entity_id", "created_at"),
+        CheckConstraint("entity_type IN ('knowledge','strategy')",
+                        name="ck_lifecycle_transitions_entity"),
+        CheckConstraint("kind IN ('" + "','".join(LIFECYCLE_KINDS) + "')",
+                        name="ck_lifecycle_transitions_kind"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    entity_type: Mapped[str] = mapped_column(String(16))
+    entity_id: Mapped[str] = mapped_column(String(36), index=True)
+    kind: Mapped[str] = mapped_column(String(24), default="transition")
+    from_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    to_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    #: 乐观锁：**当时看到的版本号**（不是"迁移后"的版本号）——
+    #: 这样并发改过才能事后看出来。
+    expected_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    scope: Mapped[dict] = mapped_column(JSON, default=dict)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    actor: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "entity_type": self.entity_type, "entity_id": self.entity_id,
+            "kind": self.kind, "from_status": self.from_status,
+            "to_status": self.to_status, "expected_version": self.expected_version,
+            "scope": dict(self.scope or {}), "reason": self.reason,
+            "actor": self.actor, "payload": dict(self.payload or {}),
             "created_at": _iso(self.created_at),
         }

@@ -85,6 +85,12 @@ NON_LEGACY_TABLES = (
     # P8.1 分析运行（契约 §3 analysis_runs；**纯新增表**，不建外键、不落新列在既有表上）。
     # ⚠️ 同一条教训：不登记就有静默造出错误形状"遗留库"的风险。
     "analysis_runs",
+    # P8.2 知识与策略生命周期（契约 §3 knowledge_versions / strategy_versions；
+    # `lifecycle_transitions` 是审计流水，契约未单列、映射见迁移报告）。
+    # ⚠️ 同上：纯新增表，不登记就会被夹具静默造出错误形状的"遗留库"。
+    "knowledge_versions",
+    "strategy_versions",
+    "lifecycle_transitions",
 )
 
 # 兼容旧名（P1 时期的调用点）
