@@ -570,17 +570,30 @@ def test_retention_stays_out_of_selection_namespace():
 
     若有人把保留接口挪回 /selection，那条守卫（该命名空间只有一个写入口）
     会立刻变红；这条测试把"为什么不能挪"钉进代码，而不只是写在注释里。
+
+    ⚠️ 命名空间**按路径段**判定，不是 ``startswith("/api/v1/selection")``：
+    契约 §11 的 ``/selection-feedback/*`` 是另一行（选品**反馈**，不是选品**数据**桥）。
+    按前缀匹配会把它误算进来，导致这条守卫为契约要求的端点变红
+    （P8.3 实测，见 P8.md §3.8）。同一份边界也写在
+    ``test_source_eligibility._in_selection_namespace`` —— **改一处要改另一处**。
     """
     from app.main import app as fastapi_app
+
+    def in_selection(path: str) -> bool:
+        return path == "/api/v1/selection" or path.startswith("/api/v1/selection/")
 
     spec = fastapi_app.openapi()
     write_methods = {"post", "put", "patch", "delete"}
 
     selection_writes = [
         path for path, ops in spec["paths"].items()
-        if path.startswith("/api/v1/selection") and set(ops) & write_methods
+        if in_selection(path) and set(ops) & write_methods
     ]
     assert selection_writes == ["/api/v1/selection/sync"]
+    # 正向对照：判定确实把 /selection/sync 算进来了
+    assert in_selection("/api/v1/selection/sync")
+    # 反向对照：反馈包不是这个命名空间
+    assert not in_selection("/api/v1/selection-feedback/export")
 
     retention_writes = [
         path for path, ops in spec["paths"].items()

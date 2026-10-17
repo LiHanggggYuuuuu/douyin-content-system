@@ -753,6 +753,39 @@ def test_http_rejects_action_with_unmapped_product(client, db_session):
     assert r.json()["detail"]["code"] == "UNMAPPED_PRODUCT"
 
 
+def test_feedback_namespace_is_not_the_selection_readonly_bridge():
+    """``/selection-feedback`` 与 ``/selection`` 是**两个**命名空间。
+
+    为什么非要有这条：``test_source_eligibility`` 里那条「选品命名空间只有一个写入口」
+    的守卫原本用 ``startswith("/api/v1/selection")`` 匹配，本批加了反馈包之后它变红了。
+    变红的**不是**"内容侧开始写源库了"，而是**守卫的边界画错了** ——
+    契约 §11 把 ``POST /selection-feedback/export`` 单列一行，它写的是内容库。
+
+    这条用例把这个判断钉在代码里：以后再有人往 ``/selection`` 下加写端点，
+    守卫仍然会红；而反馈包这条**不算**。
+    """
+    from app.main import app as fastapi_app
+
+    spec = fastapi_app.openapi()
+
+    def in_selection(path: str) -> bool:
+        return path == "/api/v1/selection" or path.startswith("/api/v1/selection/")
+
+    # 正对照：只读桥确实在这个命名空间里
+    assert in_selection("/api/v1/selection/sync")
+    assert in_selection("/api/v1/selection/status")
+
+    feedback_paths = [p for p in spec["paths"] if p.startswith("/api/v1/selection-feedback")]
+    assert feedback_paths, "反馈包路由没挂上"
+    for p in feedback_paths:
+        assert not in_selection(p), f"{p} 被误判成了选品只读桥的路径"
+
+    # 反向：反馈包这个命名空间里**只有**写内容库的端点，没有写选品表的动作 ——
+    # 由 `test_content_modules_have_no_write_path_to_selection_tables` 从源码侧兜住。
+    assert "/api/v1/selection-feedback/export" in spec["paths"]
+    assert "post" in spec["paths"]["/api/v1/selection-feedback/export"]
+
+
 # ================================================================ 6. 应用器（选品侧）
 APPLIER = Path("D:/WorkBuddy/工程升级/p8/scripts/p8b3_selection_applier.py")
 

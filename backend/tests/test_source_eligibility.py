@@ -439,6 +439,21 @@ def test_content_side_has_no_write_path_to_source_review_status():
     assert not offenders, f"内容侧出现写审核状态的代码：{offenders}"
 
 
+#: ``/api/v1/selection`` **这一个**命名空间（**按路径段**匹配，不是按前缀字符串）。
+#:
+#: ⚠️ 为什么不能用 ``startswith("/api/v1/selection")``：契约 §11 里
+#: ``POST /selection-feedback/export`` 是**另一行** —— 它是"选品**反馈**"
+#: （内容侧导出证据包、接收回执），与 ``/selection/*``（"选品**数据**只读桥"）
+#: 不是一个命名空间。按前缀匹配会把前者误当成后者，于是"选品命名空间只读"这条守卫
+#: 会为**契约要求的另一个端点**变红 —— 那不是发现了问题，那是守卫的边界画错了。
+#: P8.3 加反馈包时正是这样红的三条（见 P8.md §3.8）。
+#:
+#: ⚠️ 同样的边界在 ``test_snapshot_retention.py`` 里还有一份（那里守的是
+#: "保留策略不许挪回 /selection"）；**改一处要改另一处**。
+def _in_selection_namespace(path: str) -> bool:
+    return path == "/api/v1/selection" or path.startswith("/api/v1/selection/")
+
+
 def test_selection_namespace_exposes_only_one_write_endpoint():
     """选品相关路由里唯一的写入口是 /sync（读源、写内容侧），没有任何"改源"接口。"""
     from app.main import app as fastapi_app
@@ -447,11 +462,17 @@ def test_selection_namespace_exposes_only_one_write_endpoint():
     write_methods = {"post", "put", "patch", "delete"}
     writes: list[str] = []
     for path, operations in spec["paths"].items():
-        if not path.startswith("/api/v1/selection"):
+        if not _in_selection_namespace(path):
             continue
         if set(operations) & write_methods:
             writes.append(path)
     assert writes == ["/api/v1/selection/sync"], writes
+
+    # **正向对照**：这个判定必须真的把 /selection/sync 算进来 ——
+    # 否则"只有一个写入口"可能只是"一个都没算进来"。
+    assert _in_selection_namespace("/api/v1/selection/sync")
+    # **反向对照**：反馈包命名空间不在此列（契约 §11 单独一行）
+    assert not _in_selection_namespace("/api/v1/selection-feedback/export")
 
 
 def test_selection_api_accepts_no_request_body():
@@ -461,7 +482,7 @@ def test_selection_api_accepts_no_request_body():
 
     spec = fastapi_app.openapi()
     for path, operations in spec["paths"].items():
-        if not path.startswith("/api/v1/selection"):
+        if not _in_selection_namespace(path):
             continue
         for method, operation in operations.items():
             assert "requestBody" not in operation, f"{method.upper()} {path} 不该接受请求体"
