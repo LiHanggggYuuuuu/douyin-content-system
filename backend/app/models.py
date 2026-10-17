@@ -2466,3 +2466,162 @@ class ContentEvidence(Base):
             "created_by": self.created_by, "created_at": _iso(self.created_at),
         }
 
+
+
+# ------------------------------------------------- 内容侧行动回执（T36 第三段）
+#: 店主能做的「适当行动」。**封闭集合**，原文：
+#:
+#:     T36 第三段：「至少一个经店主确认的适当行动形成回执，并被下一轮研究/拍摄
+#:     任务引用；**可以是补拍或继续观察**，不要求激活策略或改评分。」
+#:
+#: ⚠️ 这里**刻意没有** ``ACTIVATE_STRATEGY`` / ``RESCORE`` / ``ADJUST_SCORE``。
+#: 「不要求激活策略或改评分」最可靠的实现方式是**表达不出来** —— 与
+#: ``content_evidence`` 不带 ``video_count`` 是同一条思路：不是靠人记得别写，
+#: 而是没有落点可写。策略激活走 P8.3 的 ``POST /strategies/{id}/activate``，
+#: 评分修订走 ``content_evidence.revision`` + 店主回执，两条都各有归口。
+ACTION_KINDS: tuple[str, ...] = ("RESHOOT", "KEEP_OBSERVING")
+#: 每种行动"做完什么算做完"。回执本身**不带**完成状态列 —— 完成与否由
+#: 「有没有被下一轮任务书引用」派生（见 ``ContentBriefReceiptRef``），
+#: 存两处就会有两处真相。
+ACTION_DONE_WHEN: dict[str, str] = {
+    "RESHOOT": "补拍的镜头在下一轮任务书里出现，且能指回这条回执",
+    "KEEP_OBSERVING": "下一轮任务书里写明「继续观察」并指回这条回执",
+}
+ACTION_SCHEMA_VERSION: str = "content-action/1"
+#: ⚠️ **不许**当 ``decided_by`` 的名字。这些是"系统自己批自己"的常见占位，
+#: 一旦允许，T36 的「经店主确认」就退化成一句注释。
+#: DB 层同一条 CHECK（``ck_content_action_receipts_decided_by_human``）兜底，
+#: 防止绕过服务层的写入 —— 但**判据只有一份**：服务层给可读错误，DB 只是护栏。
+RESERVED_ACTORS: tuple[str, ...] = (
+    "system", "auto", "bot", "scheduler", "api", "platform", "anonymous", "unknown")
+
+
+class ContentActionReceipt(Base):
+    """内容侧**行动回执**（T36 第三段；手册 §13 第 7 条）。
+
+    手册 §13 第 7 条原文：
+
+        「店主对反馈包作出确认；生成一份可追溯的回执，**并在下一轮研究/拍摄
+        任务中引用**；不为闭环强行改分。」
+
+    T36 第三段原文见 ``ACTION_KINDS``。
+
+    这张表回答的是「**店主确认了什么行动**」，回答不了的三件事各有归口：
+
+    | 问题 | 归口 |
+    |---|---|
+    | 选品侧改了什么分 | ``selection_feedback.receipt``（P8.3，T33） |
+    | 策略哪个版本生效了 | ``strategy_activations``（P8.3） |
+    | 这条行动有没有被执行 | **本表不答** —— 由「被下一轮任务书引用」派生 |
+
+    ⚠️ **本表刻意没有** ``score_delta`` / ``strategy_version_id`` / ``applied``
+    / ``status`` 任何一列。前两个是「不要求激活策略或改评分」的结构保证；
+    后两个是"把派生状态存成事实"的典型错误 —— 引用表已经能算出它。
+
+    ⚠️ **本表只追加**：一条回执登记后不原地改。要改主意就再登记一条新的，
+    两条都留着，谁先谁后看 ``decided_at``。本批**不做**撤销/覆盖关系
+    （``supersedes_id``），因为 T36 没要求，加了就是一个没有用例钉的空列。
+    """
+
+    __tablename__ = "content_action_receipts"
+    __table_args__ = (
+        # 幂等：同一份决定重复提交返回原回执，不刷两行（与 selection_feedback 同法）。
+        UniqueConstraint("receipt_hash", name="uq_content_action_receipts_hash"),
+        Index("ix_content_action_receipts_product", "product_id", "decided_at"),
+        CheckConstraint("action IN ('" + "','".join(ACTION_KINDS) + "')",
+                        name="ck_content_action_receipts_action"),
+        CheckConstraint("length(receipt_hash) = 64",
+                        name="ck_content_action_receipts_hash_len"),
+        # 「经店主确认」的结构保证：说得出是谁。空串与空白都不算。
+        CheckConstraint("length(trim(decided_by)) > 0",
+                        name="ck_content_action_receipts_decided_by_present"),
+        CheckConstraint(
+            "lower(trim(decided_by)) NOT IN ('" + "','".join(RESERVED_ACTORS) + "')",
+            name="ck_content_action_receipts_decided_by_human"),
+        # ⚠️ 用**整数列**表达"依据非空"，不用 ``CHECK (basis <> '[]')``：
+        #    PostgreSQL 的 ``json`` 类型没有 ``=``/``<>`` 运算符，那个 CHECK 在
+        #    生产库上根本建不出来（P8.2 已踩，见 ``parallel_field_count``）。
+        CheckConstraint("basis_count >= 1",
+                        name="ck_content_action_receipts_basis_present"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    schema_version: Mapped[str] = mapped_column(
+        String(32), default=ACTION_SCHEMA_VERSION)
+    #: 内容侧商品 id（``content_products.id``）。
+    #: ⚠️ 不单独 ``index=True``：``__table_args__`` 里的复合索引
+    #: ``(product_id, decided_at)`` 已经覆盖前缀查询，再加一条是冗余。
+    product_id: Mapped[str] = mapped_column(String(36))
+    #: ``RESHOOT`` / ``KEEP_OBSERVING``。
+    action: Mapped[str] = mapped_column(String(24))
+    #: **店主本人**。不是角色名、不是系统账号（见 ``RESERVED_ACTORS``）。
+    decided_by: Mapped[str] = mapped_column(String(64))
+    decided_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    #: 店主的原话/理由。可为空 —— 但空着时"凭什么这么定"就只能靠 ``basis``。
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: 这条决定的依据：``analysis_ids`` / ``metric_snapshot_ids`` /
+    #: ``publication_ids`` / ``feedback_ids`` 的引用列表。**至少一项**。
+    basis: Mapped[list] = mapped_column(JSON, default=list)
+    #: ``basis`` 的项数（见上面的 CHECK 理由）。
+    basis_count: Mapped[int] = mapped_column(Integer, default=0)
+    #: 这条回执是**在哪一轮内容之后**做出的（可空：首次行动可能没有前序任务书）。
+    #: 只用于「必须是下一轮」的判定，不建外键 —— 与 ``content_briefs`` 上
+    #: 那几个 id 类字段同理：任务书是输入快照，不该因为它的删除而级联。
+    from_brief_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    receipt_hash: Mapped[str] = mapped_column(String(64))
+    created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "schema_version": self.schema_version,
+            "product_id": self.product_id, "action": self.action,
+            "decided_by": self.decided_by, "decided_at": _iso(self.decided_at),
+            "reason": self.reason, "basis": list(self.basis or []),
+            "basis_count": self.basis_count,
+            "from_brief_id": self.from_brief_id,
+            "receipt_hash": self.receipt_hash,
+            "created_by": self.created_by, "created_at": _iso(self.created_at),
+            "done_when": ACTION_DONE_WHEN.get(self.action),
+        }
+
+
+class ContentBriefReceiptRef(Base):
+    """**下一轮任务书引用某条回执**（T36 第三段「被下一轮研究/拍摄任务引用」）。
+
+    ⚠️ **为什么不写进 ``content_briefs.body``**（与 ``content_brief_shot_states``
+    完全同一条理由，那边踩过）：``body`` 是不可变正文，它的指纹 ``body_hash``
+    参与幂等判定（同输入 ⇒ 同 hash ⇒ 复用任务书）。引用关系是**可追加的运维
+    事实**，塞进 body 会让「补录一条引用」变成「生成了一份新任务书」，
+    于是 body_hash 变了、幂等失效、旧计划全部待复核 —— 一个补录动作炸掉一条链。
+
+    ⚠️ **两个外键都建**（与 ``content_briefs`` 上那些 id 字段不同）：
+    引用关系是任务书的**从属**状态，任务书删了它没有意义；
+    而 ``content_briefs`` 上的 id 是"输入快照"，不该级联删。
+    """
+
+    __tablename__ = "content_brief_receipt_refs"
+    __table_args__ = (
+        # 同一轮引用同一条回执只留一行（重复挂返回原行，不刷副本）。
+        UniqueConstraint("brief_id", "receipt_id", name="uq_brief_receipt_refs_pair"),
+        Index("ix_brief_receipt_refs_receipt", "receipt_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    #: ⚠️ 不单独 ``index=True``：``(brief_id, receipt_id)`` 的唯一约束已经
+    #: 覆盖 ``brief_id`` 前缀；反方向的 ``receipt_id`` 才需要单独索引。
+    brief_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("content_briefs.id", ondelete="CASCADE"))
+    receipt_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("content_action_receipts.id", ondelete="CASCADE"))
+    #: 这一轮**怎么用**了这条回执（例：第 3 镜补拍，依据：上轮 24h 完播偏低）。
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "brief_id": self.brief_id,
+            "receipt_id": self.receipt_id, "note": self.note,
+            "created_by": self.created_by, "created_at": _iso(self.created_at),
+        }

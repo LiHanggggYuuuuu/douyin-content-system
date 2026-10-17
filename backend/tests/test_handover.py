@@ -96,10 +96,11 @@ def test_every_waiting_code_has_an_action():
 
 
 def test_coverage_block_reports_no_gap():
-    assert len(TR.WAITING) == 11
-    assert len([c for c in HO.ACTIONS if c in TR.WAITING]) == 11
+    # ⚠️ 不写死条数（"写死数字必烂"）：改成**双向**差集为空。
+    #    单向只证明"每个等待码都有映射"，证明不了"映射里没有多余的码"
+    #    —— 后者才是注入把新码塞进来时会被抓到的地方。
     assert [c for c in TR.WAITING if c not in HO.ACTIONS] == []
-
+    assert [c for c in HO.ACTIONS if c not in TR.WAITING] == []
 
 def test_every_item_says_who_what_and_why():
     for code, row in HO.ACTIONS.items():
@@ -107,8 +108,11 @@ def test_every_item_says_who_what_and_why():
         assert row["kind"] in HO.KINDS, code
         for key in ("action", "done_when", "source"):
             assert row[key].strip(), f"{code} 缺 {key}"
-        # 出处必须真的引到手册 §13，否则"凭什么要做"就是编的
-        assert "§13" in row["source"], code
+        # 出处必须真的引到正本，否则"凭什么要做"就是编的。
+        # ⚠️ 判据来源有**两处**：手册 §13，以及矩阵 T36（第三段行动回执只在
+        #    T36 里有，§13 第 7 条是同一件事的另一句）。只认 §13 会把合法的
+        #    T36 条目判成"编的" —— 那是断言比正本窄，不是实现错。
+        assert ("§13" in row["source"]) or ("T36" in row["source"]), code
 
 
 # ================================================================ 2. 不颁发通过
@@ -128,13 +132,22 @@ def test_note_says_it_never_grants_a_pass():
 
 
 # ================================================================ 3. 派生：全链完整
-def test_complete_chain_has_no_chain_items(db, tmp_path):
+def test_complete_chain_still_waits_for_the_owner_action(db, tmp_path):
+    """全链跑完 ≠ 移交清单为空：T36 第三段那一步还在等店主。
+
+    ⚠️ P9.3 之前这条用例断言的是 ``READY_FOR_ACCEPTANCE`` —— 那时「有反馈包回执」
+    就是链的终点。T36 第三段（店主确认的行动 + 被下一轮引用）建了落点之后，
+    终点往后挪了一格：**软件不再替店主把这一步算成已完成**。
+    这不是"把用例改绿"，是判据按正本补齐了。
+    """
     fx = FX.build_chain(db, tmp_path)
     out = HO.build(db, fx["product"].id)
 
-    assert out["verdict"] == "READY_FOR_ACCEPTANCE"
-    assert out["items"] == [], f"全链完整却还有链上未完成项：{_codes(out['items'])}"
-    assert out["counts"]["chain_items"] == 0
+    assert out["verdict"] == "WAITING_BUSINESS"
+    codes = _codes(out["items"])
+    assert "WAITING_ACTION_RECEIPT" in codes
+    # 这一步只能由店主做：不能派给 software 或 external
+    assert all(i["owner"] == "owner" for i in out["items"]), out["items"]
 
 
 def test_complete_chain_still_carries_the_checklist_extras(db, tmp_path):
@@ -142,12 +155,14 @@ def test_complete_chain_still_carries_the_checklist_extras(db, tmp_path):
     fx = FX.build_chain(db, tmp_path)
     out = HO.build(db, fx["product"].id)
 
-    assert out["counts"]["checklist_items"] == len(HO.EXTRAS) == 5
+    assert out["counts"]["checklist_items"] == len(HO.EXTRAS) == 4
     codes = _codes(out["checklist_extras"])
     # 这四条是链上**根本查不到**的，最容易在"把 waiting 打成一张纸"时漏掉
-    for must in ("S13_AUTO_SOURCE", "S13_NEXT_ROUND_REF",
-                 "S13_TIMING_BASELINE", "S13_RECOVERY_DOC"):
+    for must in ("S13_AUTO_SOURCE", "S13_TIMING_BASELINE", "S13_RECOVERY_DOC"):
         assert must in codes
+    # P9.3 起「回执被下一轮引用」**在链上可查**了，所以它必须从这一栏消失 ——
+    # 留着会让同一件事出现两次（一次说"链上看不到"，一次说"链上正等着"）。
+    assert "S13_NEXT_ROUND_REF" not in codes
     assert all(e["in_chain"] is False for e in out["checklist_extras"])
 
 

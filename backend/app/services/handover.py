@@ -121,9 +121,28 @@ ACTIONS: dict[str, dict[str, Any]] = {
     },
     "WAITING_RECEIPT": {
         "owner": "owner", "kind": "work",
-        "action": "确认一个适当行动（补拍 / 继续观察 / 核对规格），并导入回执",
+        "action": "确认一个适当行动（补拍 / 继续观察 / 核对规格），并导入反馈包回执",
         "done_when": "该反馈包 status == RECEIPT_IMPORTED",
         "source": "手册 §13-7「店主确认一个适当行动…生成回执」",
+    },
+    # ---- T36 第三段：行动回执本身，以及它被下一轮引用 ----
+    # ⚠️ 与上一条 ``WAITING_RECEIPT`` **不是同一件事**，别合并：
+    #    ``WAITING_RECEIPT`` 说的是「反馈包回执」（T33，选品侧那条链的确认）；
+    #    下面两条说的是「店主确认的**行动**」以及「这个行动被下一轮引用」（T36）。
+    #    合并会让"确认了反馈包"被读成"已经做了决定"。
+    "WAITING_ACTION_RECEIPT": {
+        "owner": "owner", "kind": "work",
+        "action": ("看完这次分析的结论后做一个明确决定：补拍（写清哪个镜头）还是继续观察，"
+                   "并登记成一条行动回执（必须写清是哪位店主确认的）"),
+        "done_when": "该商品有 content_action_receipts 行，且 decided_by 是店主本人",
+        "source": ("T36 第三段「至少一个经店主确认的适当行动形成回执…"
+                   "可以是补拍或继续观察，不要求激活策略或改评分」"),
+    },
+    "WAITING_NEXT_ROUND_REF": {
+        "owner": "owner", "kind": "work",
+        "action": "在回执**之后**生成的那一轮任务书上挂上这条回执的引用（记清这一轮怎么用它）",
+        "done_when": "该回执出现在某份更晚任务书的 content_brief_receipt_refs 里",
+        "source": "T36 第三段「…并被下一轮研究/拍摄任务引用」",
     },
 }
 
@@ -150,15 +169,13 @@ EXTRAS: tuple[dict[str, Any], ...] = (
         "why_not_in_chain": ("库里**有** video_outs.review_report 这一列，但 waiting[] 只判"
                             "「有没有成片」，不判「成片有没有人签字」—— 这是链的一处已知盲区。"),
     },
-    {
-        "code": "S13_NEXT_ROUND_REF",
-        "owner": "owner", "kind": "work",
-        "action": "让这条回执被下一轮研究/拍摄任务引用（补拍或继续观察都算）",
-        "done_when": "下一轮任务书里能指出它引用了哪条回执",
-        "source": "手册 §13-7「…并在下一轮研究/拍摄任务中引用；不为闭环强行改分」",
-        "in_chain": False,
-        "why_not_in_chain": "「被引用」是两轮之间的关系，单条内容的链看不到下一轮。",
-    },
+    # ⚠️ 这里**原本**有一条 ``S13_NEXT_ROUND_REF``（「让这条回执被下一轮引用」），
+    #    ``in_chain=False``，理由写的是「被引用是两轮之间的关系，单条内容的链
+    #    看不到下一轮」。P9.3 建了 ``content_action_receipts`` +
+    #    ``content_brief_receipt_refs`` 之后，这个盲区**不再存在** ——
+    #    所以它从本栏移到了 ``ACTIONS``（``WAITING_ACTION_RECEIPT`` /
+    #    ``WAITING_NEXT_ROUND_REF``）。
+    #    留着它会让同一件事出现两次：一次说"链上看不到"，一次说"链上正等着"。
     {
         "code": "S13_TIMING_BASELINE",
         "owner": "owner", "kind": "work",

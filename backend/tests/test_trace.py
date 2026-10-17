@@ -407,11 +407,19 @@ def test_no_receipt_is_waiting_receipt(db, tmp_path):
 
 
 def test_closed_is_record_level_only(db, tmp_path):
-    """``closed`` 只在**记录层面**成立 —— 它不等于端到端通过。"""
+    """``closed`` 只在**记录层面**成立 —— 它不等于端到端通过。
+
+    ⚠️ P9.3 起这条链路会同时出现 ``closed=True`` 与 ``waiting=[WAITING_ACTION_RECEIPT]``。
+    这不是矛盾，正是**本条用例要证明的事**：记录层面（反馈包回执已导入）闭合了，
+    而 T36 第三段那一步（店主确认行动、且被下一轮引用）还在等。
+    ``closed`` 若因为"等店主"而变 False，那它就和 ``waiting`` 说了同一件事，
+    两者都不再各自有用。
+    """
     chain = FX.build_chain(db, tmp_path)
     out = _trace(db, "feedback", chain["feedback"].id)
     assert out["completeness"]["closed"] is True
-    assert out["completeness"]["waiting_reason"] is None
+    # 记录层面闭合，但行动层还等着 —— 两者**同时**成立才叫"只到记录层面"。
+    assert out["completeness"]["waiting_reason"] == "WAITING_ACTION_RECEIPT"
     note = out["completeness"]["note"]
     assert "端到端" in note
     assert "不表示" in note

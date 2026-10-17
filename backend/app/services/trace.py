@@ -39,10 +39,11 @@ from typing import Any, Iterable, Sequence
 from sqlalchemy.orm import Session
 
 from .. import models
+from . import content_actions as CA
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = "trace/1"
+SCHEMA_VERSION = "trace/2"
 
 #: 锚点白名单（**封闭集合**）。不接受任意表名 —— 那等于把整个库都变成追溯入口。
 ANCHOR_KINDS: tuple[str, ...] = (
@@ -54,7 +55,7 @@ ANCHOR_KINDS: tuple[str, ...] = (
 STAGES: tuple[str, ...] = (
     "product", "variant", "fact_version", "brief", "shot_state", "shot",
     "plan", "render", "publication", "snapshot", "analysis", "feedback",
-    "content_evidence",
+    "action_receipt", "content_evidence",
 )
 
 #: 手册 §13 的措辞：这些是"等待真实业务验收"，**不是失败**。
@@ -70,6 +71,11 @@ WAITING: dict[str, str] = {
     "WAITING_ANALYSIS": "有指标窗口但还没有分析 ⇒ 等待分析运行",
     "WAITING_FEEDBACK": "有分析但还没有反馈包 ⇒ 等待导出",
     "WAITING_RECEIPT": "反馈包还没有回执 ⇒ 等待店主确认",
+    # ---- T36 第三段（店主确认的行动，以及它被下一轮引用）----
+    "WAITING_ACTION_RECEIPT": ("还没有店主确认的行动回执 ⇒ 等待店主决定「补拍」或「继续观察」"
+                               "（T36 第三段）"),
+    "WAITING_NEXT_ROUND_REF": ("已有行动回执，但还没有任何一轮任务书引用它 ⇒ "
+                               "等待下一轮研究/拍摄任务引用（T36 第三段）"),
 }
 
 
@@ -456,6 +462,17 @@ def _gather(db: Session, *, product_id: str, brief_id: str | None) -> dict[str, 
     evidences = db.query(models.ContentEvidence).filter(
         models.ContentEvidence.product_id == product_id).all()
 
+    # ---- T36 第三段：店主确认的行动回执 + 哪些轮引用了它们 ----
+    # ⚠️ 两个口径**不同**，不能混成一个列表：
+    #    - ``action_receipts`` 按**商品**收 —— 一条回执可能被好几轮引用。
+    #    - ``receipt_refs`` 按**本轮**收 —— 这一轮引用了哪些回执。
+    #    - ``receipt_citations`` 是商品级反向索引 —— 判「至少一条被引用」用它，
+    #      用本轮引用去判会把「别的轮已经引用了」误报成「还没被引用」。
+    receipts = CA.receipts_of_product(db, product_id)
+    receipt_refs = CA.refs_of_brief(db, brief.id) if brief is not None else []
+    receipt_citations = CA.refs_map_of_product(
+        db, product_id, receipt_ids=[r.id for r in receipts])
+
     return {
         "product": product, "brief": brief,
         "variants": variants, "facts": facts,
@@ -463,6 +480,9 @@ def _gather(db: Session, *, product_id: str, brief_id: str | None) -> dict[str, 
         "plans": plans, "renders": renders, "pubs": pubs,
         "snaps": snaps, "analyses": analyses, "feedbacks": feedbacks,
         "evidences": evidences,
+        "action_receipts": receipts,
+        "receipt_refs": receipt_refs,
+        "receipt_citations": receipt_citations,
     }
 
 
@@ -523,10 +543,18 @@ def _build_nodes(g: dict[str, Any]) -> list[dict[str, Any]]:
         nodes.append(_node("content_evidence", e.id, version=e.schema_version,
                            status=e.status, label=(e.evidence_hash or "")[:12] or None,
                            parallel_to=list(e.parallel_to or [])))
+    for r in g["action_receipts"]:
+        # 「店主确认了什么行动」——``status`` 放 action 本身，因为回执没有别的状态：
+        # 它一登记就是已确认的（DRAFT 态是没有意义的，谁会在草稿上下决定）。
+        nodes.append(_node("receipt", r.id, version=r.schema_version,
+                           status=r.action, label=r.decided_by,
+                           decided_at=_iso(r.decided_at),
+                           basis=list(r.basis or [])))
     return nodes
 
 
-def _build_links(g: dict[str, Any]) -> list[dict[str, Any]]:
+def _build_links(g: dict[str, Any],
+                 nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     links: list[dict[str, Any]] = []
     b = g["brief"]
     for v in g["variants"]:
@@ -582,6 +610,28 @@ def _build_links(g: dict[str, Any]) -> list[dict[str, Any]]:
                 links.append(_link(_ref("publication", str(pid)),
                                    _ref("content_evidence", e.id),
                                    "content_evidence.publication_ids",
+                                   via_kind="shared_list"))
+
+    # ---- T36 第三段：回执被下一轮引用；回执的依据指向链上的事实 ----
+    # ⚠️ 集合用 ``n["ref"]``（``kind:id``），**不是** ``n["id"]``（裸 id）。
+    #    这里用错会静默失效：``_ref()`` 造的是带前缀的串，与裸 id 永远不相等，
+    #    于是下面每条 basis 边都被跳过，而图看起来"只是少了几条边"。
+    #    本批实测撞过：``actions.basis_outside_this_chain`` 把所有依据都报成链外。
+    known = {n["ref"] for n in nodes}
+    for ref in g["receipt_refs"]:
+        links.append(_link(_ref("receipt", str(ref.receipt_id)),
+                           _ref("brief", str(ref.brief_id)),
+                           "content_brief_receipt_refs.brief_id"))
+    for r in g["action_receipts"]:
+        for token in (r.basis or []):
+            kind, _, ident = str(token).partition(":")
+            # ⚠️ 只连**本链上真的有**的依据节点。依据可能指向另一轮的分析 ——
+            #    那种情况在 ``actions.external_basis`` 里**点名**，这里不硬连。
+            #    硬连会造出一条指向不存在节点的边，图就自相矛盾（比缺一条边更坏）。
+            src = _ref(kind, ident)
+            if src in known:
+                links.append(_link(src, _ref("receipt", str(r.id)),
+                                   "content_action_receipts.basis",
                                    via_kind="shared_list"))
     return links
 
@@ -663,7 +713,8 @@ def _versions_of(nodes: Sequence[dict[str, Any]]) -> dict[str, list[Any]]:
                                       if n["kind"] == "analysis"
                                       and n["version"] is not None})
     out["schema_version"] = sorted({str(n["version"]) for n in nodes
-                                    if n["kind"] in ("feedback", "content_evidence")
+                                    if n["kind"] in ("feedback", "content_evidence",
+                                                     "receipt")
                                     and n["version"] is not None})
     return out
 
@@ -783,12 +834,83 @@ def _broken_and_waiting(db: Session, g: dict[str, Any], expected_pid: str
                         "detail": WAITING["WAITING_FEEDBACK"]})
         return broken, waiting
 
-    if not any(f.status == "RECEIPT_IMPORTED" for f in g["feedbacks"]):
+    imported = [f for f in g["feedbacks"] if f.status == "RECEIPT_IMPORTED"]
+    if not imported:
         waiting.append({"code": "WAITING_RECEIPT", "stage": "feedback",
                         "detail": WAITING["WAITING_RECEIPT"],
                         "feedbacks": [f.id for f in g["feedbacks"]]})
+        # ⚠️ 这里**不**继续判行动回执：反馈包还没被店主确认，就谈「他确认了
+        #    什么行动」等于跳过了前一步。T36 的语序是「…反馈包」→「至少一个…回执」。
+        return broken, waiting
+
+    # ---- T36 第三段：店主确认的行动回执 → 被下一轮研究/拍摄任务引用 ----
+    # ⚠️ 位置是判据的一部分：必须在**所有**「没有下一段就 return」之后。
+    #    放在前面会被那些 return 挡掉，变成一条**永远打不到**的死判据 ——
+    #    批 1 在 ``PUBLICATION_WITHOUT_TRACEABLE_PLAN`` 上踩过同一个坑。
+    receipts = g["action_receipts"]
+    if not receipts:
+        waiting.append({"code": "WAITING_ACTION_RECEIPT",
+                        "stage": "action_receipt",
+                        "detail": WAITING["WAITING_ACTION_RECEIPT"]})
+    elif not any(g["receipt_citations"].get(str(r.id)) for r in receipts):
+        # ⚠️ 用**商品级**反向索引判「至少一条被引用」，不用本轮的 ``receipt_refs``：
+        #    回执被**别的**轮引用过时，用本轮去判会误报成「还没被引用」。
+        waiting.append({"code": "WAITING_NEXT_ROUND_REF",
+                        "stage": "action_receipt",
+                        "detail": WAITING["WAITING_NEXT_ROUND_REF"],
+                        "receipts": [r.id for r in receipts]})
 
     return broken, waiting
+
+
+def _actions_section(g: dict[str, Any],
+                     nodes: list[dict[str, Any]]) -> dict[str, Any]:
+    """T36 第三段的三问，逐个给答案（**不问就不编**）。
+
+    1. 店主确认了什么行动？（``receipts``）
+    2. 这条回执被**哪几轮**任务书引用了？（``cited_by``，可多轮）
+    3. 我这一轮引用了谁？（``cited_by_this_brief``）
+    """
+    known = {n["ref"] for n in nodes}
+    citations = g["receipt_citations"]
+    cited_here = {str(r.receipt_id) for r in g["receipt_refs"]}
+    rows: list[dict[str, Any]] = []
+    external: list[dict[str, Any]] = []
+    for r in g["action_receipts"]:
+        cites = citations.get(str(r.id), [])
+        outside: list[str] = []
+        for token in (r.basis or []):
+            kind, _, ident = str(token).partition(":")
+            if _ref(kind, ident) not in known:
+                outside.append(str(token))
+                external.append({
+                    "receipt_id": r.id, "basis": str(token),
+                    "why": "该依据不在本链上（可能属于同商品的另一轮内容）",
+                })
+        rows.append({
+            "receipt_id": r.id, "action": r.action,
+            "decided_by": r.decided_by, "decided_at": _iso(r.decided_at),
+            "reason": r.reason, "basis": list(r.basis or []),
+            "done_when": CA.ACTIONS_DONE_WHEN.get(r.action),
+            "cited_by": [
+                {"brief_id": c.brief_id, "note": c.note,
+                 "via": "content_brief_receipt_refs.brief_id"} for c in cites],
+            "cited_count": len(cites),
+            "cited_by_this_brief": str(r.id) in cited_here,
+            "basis_outside_this_chain": outside,
+        })
+    return {
+        "receipts": rows,
+        "counts": {
+            "receipts": len(rows),
+            "cited": sum(1 for r in rows if r["cited_count"]),
+            "cited_by_this_brief": len(cited_here),
+        },
+        "external_basis": external,
+        "note": ("「被引用」只说明下一轮任务书**指回了**这条回执，"
+                 "不说明这一轮做得更好 —— 效果要比下一轮的真实指标。"
+                 "本段没有任何评分或策略字段（T36：不要求激活策略或改评分）。"),
+    }
 
 
 def _stage_of(g: dict[str, Any], broken: list[dict[str, Any]],
@@ -820,6 +942,12 @@ def _stage_of(g: dict[str, Any], broken: list[dict[str, Any]],
         return "analysis", False
     if not any(f.status == "RECEIPT_IMPORTED" for f in g["feedbacks"]):
         return "feedback", False
+    # ⚠️ 这里**不**加"行动回执"分支，是一个刻意的判断：
+    #    ``closed`` 说的是「**这一条内容链**的记录层面是否闭合」，而"回执被下一轮
+    #    引用"是**跨轮**的关系 —— 它不属于单条链的顺序阶段。把它并进 ``closed``，
+    #    会让「这条链闭环了没有」这个问题有两个答案。
+    #    行动层的缺口由 ``waiting``（WAITING_ACTION_RECEIPT / WAITING_NEXT_ROUND_REF）
+    #    与 ``actions`` 段表达，两者不重叠、不互相覆盖。
     return "feedback", True
 
 
@@ -995,7 +1123,7 @@ def trace_chain(db: Session, *, anchor_kind: str, anchor_id: str,
 
     g = _gather(db, product_id=product_id, brief_id=brief_id)
     nodes = _build_nodes(g)
-    links = _build_links(g)
+    links = _build_links(g, nodes)
     broken, waiting = _broken_and_waiting(db, g, product_id)
     stage, closed = _stage_of(g, broken, waiting)
     consistency = _consistency(db, g, product_id)
@@ -1034,6 +1162,8 @@ def trace_chain(db: Session, *, anchor_kind: str, anchor_id: str,
         "links": links,
         "versions": _versions_of(nodes),
         "product_consistency": consistency,
+        # T36 第三段：店主确认的行动 + 被下一轮引用。**只读重建**，本模块不写它。
+        "actions": _actions_section(g, nodes),
         "broken": broken,
         "waiting": waiting,
         "completeness": {
@@ -1095,4 +1225,7 @@ def trace_product_summary(db: Session, product_id: str) -> dict[str, Any]:
             "broken": [x["code"] for x in broken],
         })
     return {"product_id": product_id, "name": product.name,
-            "content_count": len(rows), "contents": rows}
+            "content_count": len(rows), "contents": rows,
+            # T36 第三段的全景：该商品所有行动回执 + 各自被哪几轮引用。
+            # ⚠️ 按**商品**给，不按某一条内容给 —— 一条回执常被好几轮引用。
+            "actions": CA.describe(db, product_id)}

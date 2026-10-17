@@ -27,6 +27,7 @@ from .api import (analyses as analyses_api,
                   selection as selection_api,
                   selection_feedback as selection_feedback_api,
                   content_evidence as content_evidence_api,
+                  content_actions as content_actions_api,
                   handover as handover_api,
                   tags as tags_api, tasks as tasks_api,
                   trace as trace_api, viral as viral_api)
@@ -172,6 +173,12 @@ app.include_router(trace_api.router)
 # **只有 GET**，内部只调追溯。verdict 的封闭集合里**没有 PASS** ——
 # 清单空了也只到 READY_FOR_ACCEPTANCE（可交业主逐项验收），不等于通过。
 app.include_router(handover_api.router)
+
+# P9.3 新增：内容侧行动回执 + 被下一轮引用（T36 第三段）。
+# 三条端点：登记回执（必须写清店主本人）、挂到下一轮任务书、按商品查全景。
+# ⚠️ 没有"应用/生效/改分"端点 —— T36「不要求激活策略或改评分」，
+#    所以不存在一个能"一键闭环"的动作，也就没有地方可以假装闭环。
+app.include_router(content_actions_api.router)
 
 # 媒体文件静态访问（仅本机）
 config.MEDIA_DIR.mkdir(parents=True, exist_ok=True)

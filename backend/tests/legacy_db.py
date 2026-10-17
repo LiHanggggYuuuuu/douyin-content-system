@@ -98,6 +98,12 @@ NON_LEGACY_TABLES = (
     # P8.4 本店内容证据（T34 并列区；**纯新增表**）。同样必须登记 —— 漏登记时
     # 夹具会静默造出"错形状的遗留库"，而"旧库能升级"的用例全绿。
     "content_evidence",
+    # P9.3 内容侧行动回执 + 任务书引用（T36 第三段；两张纯新增表）。
+    # ⚠️ 子表在前：content_brief_receipt_refs 同时外键指向 content_briefs
+    #    与 content_action_receipts。漏登记时本模块的自校验会**大声失败** ——
+    #    P9.3 全量回归实测正是它先响的（9 条 migration/startup 用例一起红）。
+    "content_brief_receipt_refs",
+    "content_action_receipts",
 )
 
 # 兼容旧名（P1 时期的调用点）
