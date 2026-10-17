@@ -2190,3 +2190,157 @@ class LifecycleTransition(Base):
             "actor": self.actor, "payload": dict(self.payload or {}),
             "created_at": _iso(self.created_at),
         }
+
+
+# ------------------------------------------------- P8.3 选品反馈包与回执（T33）
+#: 反馈包的状态。**只有两态**，不把"店主怎么处理的"塞进状态 ——
+#: 那是 ``receipt.applied_actions`` 的内容。两态的含义是"内容侧知道了什么"：
+#:
+#: * ``EXPORTED``：包已导出，内容侧**还不知道**选品侧怎么处理；
+#: * ``RECEIPT_IMPORTED``：回执已显式导入（不论店主改没改分）。
+FEEDBACK_STATUSES: tuple[str, ...] = ("EXPORTED", "RECEIPT_IMPORTED")
+
+#: 建议动作的类型白名单。**每一个都对应选品侧一个既有业务函数**（契约 §13
+#: 「通过现有业务函数写入修正和review_log」）：
+#:
+#: ====================  ==========================================
+#: ``FIX_DIMENSION``     ``dao.fix_product_dimension(product_id, dim, new_score, reason)``
+#: ``SET_STATUS``        ``dao.update_product_status(product_id, status, user_comment)``
+#: ``RETRACT``           ``dao.retract_product(product_id, reason)``
+#: ``RECOVER``           ``dao.recover_product(product_id, reason)``
+#: ``NO_CHANGE``         **不调用任何函数** —— 只记录"决定不改"及原因
+#: ====================  ==========================================
+#:
+#: ⚠️ 白名单的意义不只是"防写错"：它让**反馈包里不可能出现**"执行某段 SQL"这种动作。
+#: 契约 §13「所有字段为建议证据，**不携带直接SQL或执行命令**」在**类型层**就成了真。
+FEEDBACK_ACTION_TYPES: tuple[str, ...] = (
+    "FIX_DIMENSION", "SET_STATUS", "RETRACT", "RECOVER", "NO_CHANGE")
+
+#: 源记录在内容侧的映射状态（**「未知商品映射不自动应用」的判据**）。
+#:
+#: * ``MAPPED``：``source_product_links.content_product_id`` 非空；
+#: * ``UNMAPPED``：为空 ⇒ **只进 findings / limitations，不得产生任何 action**。
+MAPPING_STATUSES: tuple[str, ...] = ("MAPPED", "UNMAPPED")
+
+#: 反馈包格式版本（契约 §13 第一项 ``schema_version``）。
+FEEDBACK_SCHEMA_VERSION: str = "selection-feedback/1"
+
+
+class SelectionFeedback(Base):
+    """选品反馈包 + 回执（契约 §3 ``selection_feedback``；§13 协议；验收 **T33**）。
+
+    契约 §3 原文行：
+
+        | selection_feedback | id,source_links,product_ids,analysis_ids,findings,
+          limitations,status,receipt | **feedback_id幂等应用** |
+
+    契约 §13 全文的两段，逐句对应到本表的列：
+
+    1. 「反馈包含 schema_version、feedback_id、created_at、source_record_ids、
+       content_product_ids、analysis_run_ids、metric_windows、evidence_refs、findings、
+       limitations、proposed_actions。」
+       ⇒ ``schema_version`` / ``id``（= feedback_id）/ ``created_at`` / ``source_links``
+       （内含 source_record_ids 与各自的映射状态）/ ``product_ids`` / ``analysis_ids`` /
+       ``metric_windows`` / ``evidence_refs`` / ``findings`` / ``limitations`` /
+       ``proposed_actions``。
+    2. 「选品侧读取包后显示：哪个商品、哪些视频/窗口、做了几次尝试、可拍性与成本、
+       点击/成交证据是否可归属、建议改什么。」
+       ⇒ ``preview``（**给选品侧看的摘要**，逐项对应该句的六个问句）。
+    3. 「店主确认后通过现有业务函数写入修正和review_log；生成receipt含feedback_id、
+       applied_actions、actor、time。」
+       ⇒ ``receipt``（四个键）+ ``receipt_actor`` / ``receipt_at``（可查询，不必只埋在 JSON）。
+    4. 「重复包只显示既有回执，不能重复加分。」
+       ⇒ ``package_hash`` 唯一（同输入重复导出返回**原包**）+ ``receipt_hash`` 唯一
+       （同一份回执重复导入返回**原回执**，不重复应用）。
+    5. 「内容侧通过显式导入回执同步显示状态，**不主动改选品库**。」
+       ⇒ 本表在**内容库**里；内容侧对 ``selection.db`` 只有 ``SelectionReader``（只读）。
+
+    ⚠️ **为什么 ``package_hash`` 不含 ``id`` / ``created_at``**：幂等导出的键必须是
+    "**这份输入**"，不是"**这次请求**"。把 id/时间算进去，每次导出都是新 hash ⇒
+    "重复包只显示既有回执"永远不成立。所以 hash 只对**实质内容**取（见
+    ``services/selection_feedback.compute_package_hash``）。
+    """
+
+    __tablename__ = "selection_feedback"
+    __table_args__ = (
+        # 幂等导出的键：同输入第二次导出直接返回原包（不新建行）。
+        UniqueConstraint("package_hash", name="uq_selection_feedback_package_hash"),
+        # 幂等导入的键：同一份回执第二次导入直接返回原回执（不重复应用）。
+        UniqueConstraint("receipt_hash", name="uq_selection_feedback_receipt_hash"),
+        Index("ix_selection_feedback_status", "status", "created_at"),
+        CheckConstraint("status IN ('" + "','".join(FEEDBACK_STATUSES) + "')",
+                        name="ck_selection_feedback_status"),
+        CheckConstraint("length(package_hash) = 64",
+                        name="ck_selection_feedback_package_hash_len"),
+        CheckConstraint("receipt_hash IS NULL OR length(receipt_hash) = 64",
+                        name="ck_selection_feedback_receipt_hash_len"),
+        # 单向蕴含：**收到回执就必须能说出是谁、什么时候确认的**。
+        # 反过来不成立（EXPORTED 时 receipt 必须为空，但那由服务层保证，不写成双向 ——
+        # 双向蕴含会让"撤回一个错导入的回执"变成不可表达的运维动作）。
+        CheckConstraint(
+            "status <> 'RECEIPT_IMPORTED' OR (receipt IS NOT NULL "
+            "AND receipt_actor IS NOT NULL AND receipt_at IS NOT NULL)",
+            name="ck_selection_feedback_receipt_present"),
+    )
+
+    #: ``feedback_id``。契约 §3 的 ``id``。
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    #: 契约 §13 第一项。格式变了就要新版适配器，不能默默按新格式读旧包。
+    schema_version: Mapped[str] = mapped_column(
+        String(32), default=FEEDBACK_SCHEMA_VERSION)
+    #: **语义指纹**（sha256 hex，不含 id/created_at）。唯一 ⇒ 幂等导出。
+    package_hash: Mapped[str] = mapped_column(String(64))
+    #: 来源记录引用：``[{source_system, source_record_id, content_product_id,
+    #: mapping_status, batch_id}]``。``mapping_status=UNMAPPED`` 的条目**不会**出现在
+    #: ``proposed_actions`` 里（结构上不可能对未知映射发起动作）。
+    source_links: Mapped[list] = mapped_column(JSON, default=list)
+    #: 内容侧商品 id（去重、排序）。
+    product_ids: Mapped[list] = mapped_column(JSON, default=list)
+    #: 参与本包的 ``analysis_runs.id``（**不是** dataset_hash —— 重跑是独立运行）。
+    analysis_ids: Mapped[list] = mapped_column(JSON, default=list)
+    #: 指标窗口证据：``[{publication_id, window, source_cutoff_at, plays, likes,
+    #: metric_snapshot_ids, ...}]``。没有它，"反馈可追溯到具体发布与指标窗口"
+    #: （实施手册 §12 关卡原文）就只是句口号。
+    metric_windows: Mapped[list] = mapped_column(JSON, default=list)
+    #: 证据引用：``{analysis_runs: [...], metric_snapshots: [...], publications: [...]}``。
+    evidence_refs: Mapped[dict] = mapped_column(JSON, default=dict)
+    #: 结论（逐条带 ``analysis_run_id`` 与 ``verdict``，便于对账到具体运行）。
+    findings: Mapped[list] = mapped_column(JSON, default=list)
+    #: 限制（**分开列**，不混进 findings —— 混在一起读的人会把它当结论）。
+    limitations: Mapped[list] = mapped_column(JSON, default=list)
+    #: 建议动作（``action_type`` 必须在白名单内；**不含 SQL**）。
+    proposed_actions: Mapped[list] = mapped_column(JSON, default=list)
+    #: 给选品侧看的摘要（契约 §13 第二段的六个问句，逐项一个键）。
+    preview: Mapped[dict] = mapped_column(JSON, default=dict)
+    #: 本机包文件清单：``[{format: "json"|"markdown", path, sha256, bytes}]``。
+    export_files: Mapped[list] = mapped_column(JSON, default=list)
+    status: Mapped[str] = mapped_column(String(24), default="EXPORTED")
+    #: 回执：``{feedback_id, applied_actions, actor, time, skipped, failed}``。
+    receipt: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    #: 回执指纹（sha256 hex）。唯一 ⇒ 同一份回执重复导入**不重复应用**。
+    receipt_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    receipt_actor: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    receipt_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "schema_version": self.schema_version,
+            "package_hash": self.package_hash,
+            "source_links": list(self.source_links or []),
+            "product_ids": list(self.product_ids or []),
+            "analysis_ids": list(self.analysis_ids or []),
+            "metric_windows": list(self.metric_windows or []),
+            "evidence_refs": dict(self.evidence_refs or {}),
+            "findings": list(self.findings or []),
+            "limitations": list(self.limitations or []),
+            "proposed_actions": list(self.proposed_actions or []),
+            "preview": dict(self.preview or {}),
+            "export_files": list(self.export_files or []),
+            "status": self.status,
+            "receipt": dict(self.receipt) if self.receipt else None,
+            "receipt_actor": self.receipt_actor,
+            "receipt_at": _iso(self.receipt_at),
+            "created_by": self.created_by, "created_at": _iso(self.created_at),
+        }

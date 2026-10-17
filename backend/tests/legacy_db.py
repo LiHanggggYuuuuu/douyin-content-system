@@ -91,6 +91,10 @@ NON_LEGACY_TABLES = (
     "knowledge_versions",
     "strategy_versions",
     "lifecycle_transitions",
+    # P8.3 选品反馈包与回执（契约 §3 selection_feedback；**纯新增表**，
+    # 不建外键、不落新列在既有表上）。⚠️ 同上：不登记就会被夹具静默造出
+    # 错误形状的"遗留库"，而所有"旧库能升级"的用例照样全绿。
+    "selection_feedback",
 )
 
 # 兼容旧名（P1 时期的调用点）
