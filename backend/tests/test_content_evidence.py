@@ -240,22 +240,32 @@ def test_search_hit_absent_is_null_not_zero(db_session):
 
 
 def test_performance_keeps_zero_and_missing_apart(db_session):
-    """Σ/Σ 口径：**明确 0** 与 **缺失** 分开计，率缺分母就不算（不是 0）。"""
+    """Σ/Σ 口径：**明确 0** 与 **缺失** 分开计，率缺分母就不算（不是 0）。
+
+    三种"不完整"都要覆盖，缺一种就等于漏掉一条代码路径：
+
+    * ``plays=0``（**明确** 0）⇒ 单独计，不是"缺"；
+    * **没有快照**（没采到）⇒ 缺；
+    * ``plays=1000`` 但 ``likes=None``（**半缺**）⇒ 也不能当 0 进 Σ。
+    """
     out = _mk_out(db_session)
     srid = f"SRC-{uuid.uuid4().hex[:8]}"
     product = _mk_product(db_session, mapped_srids=(srid,))
     _mk_pub(db_session, out, srid=srid, plays=0, likes=0)        # 明确 0
-    # 「缺失」只能用**没有快照**来造：全 NULL 的快照被契约 §9「至少一个有效指标」
-    # 的库约束拒绝（那条约束是对的 —— 一行什么指标都没有的快照没有意义）。
-    _mk_pub(db_session, out, srid=srid, with_snapshot=False)
+    # 全 NULL 的快照被契约 §9「至少一个有效指标」的库约束拒绝（那条约束是对的），
+    # 所以"没采到"只能用**没有快照**来造。
+    _mk_pub(db_session, out, srid=srid, with_snapshot=False)     # 没采到
+    _mk_pub(db_session, out, srid=srid, plays=1000, likes=None)  # 半缺（有曝光没点赞）
     _mk_variant(db_session, product, facts={"材质": "钛钢"})
     db_session.commit()
 
     perf = _build(db_session, product)["performance"]
-    assert perf["zero_denominator_publications"] == 1
-    assert perf["missing_publications"] == 1
-    assert perf["usable_publications"] == 0
+    assert perf["zero_denominator_publications"] == 1, "明确 0 被算成了缺"
+    assert perf["missing_publications"] == 2, (
+        f"缺的条数不对（没采到 + 半缺 = 2）：{perf}")
+    assert perf["usable_publications"] == 0, "半缺的行被当成可用"
     assert perf["rate"] is None, "没有可用分母却算出了率"
+    assert perf["numerator_total"] is None, "缺失被写成了 0"
     assert perf["denominator_total"] is None, "缺失被写成了 0"
 
 
