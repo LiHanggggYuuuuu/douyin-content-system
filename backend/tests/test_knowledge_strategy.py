@@ -807,6 +807,46 @@ def test_rollback_requires_reason_and_restores_previous_version(db_session):
     assert eff["parameters"] == {"ranking": ["likes"]}, "回滚没真的把参数换回去"
 
 
+def test_reactivation_updates_row_but_keeps_first_activation_in_audit(db_session):
+    """**两边的语义不一样**，本用例把不对称钉住：
+
+    * **被切走**的旧版：``activated_by`` **保留**（"这一版当年是谁批的"）；
+    * **切上去**的新版：``activated_by`` 写成**这一次**的批准人
+      （"当前生效的这一版是谁批的"）。
+
+    所以"回滚到 v1"会让 v1 的 ``activated_by`` 变成回滚人 —— 那是对的。
+    **首次**由谁启用并没有丢：它在 append-only 的 ``lifecycle_transitions`` 里。
+
+    ⚠️ 这条是**真链路取证逼出来的**：我原来的取证脚本断言"回滚后 v1 的
+    activated_by 仍是 alice"，跑出来是 bob，一度以为是历史被覆盖的缺陷。
+    查下来是预期写错了 —— 但"行上覆盖"和"历史保留"这件事如果不写明，
+    下一个人还会踩同一个坑。
+    """
+    kv = _draft(db_session)
+    _activate_knowledge(db_session, kv["id"])
+    s1 = KS.create_strategy(db_session, parameters={"ranking": ["likes"]},
+                            knowledge_version_ids=[kv["id"]])
+    KS.activate_strategy(db_session, strategy_version_id=s1["id"],
+                         expected_current_id=None, actor="alice")
+    s2 = KS.create_strategy(db_session, parameters={"ranking": ["plays"]},
+                            knowledge_version_ids=[kv["id"]])
+    KS.activate_strategy(db_session, strategy_version_id=s2["id"],
+                         expected_current_id=s1["id"], actor="bob")
+
+    # 回滚到 v1，由 carol 操作
+    KS.rollback_strategy(db_session, target_version=1, reason="退回", actor="carol")
+
+    v1 = db_session.get(StrategyVersion, s1["id"])
+    assert v1.status == "ACTIVE"
+    assert v1.activated_by == "carol", "行上应记'当前生效的这一版是谁批回来的'"
+
+    # 行上换了人，但**首次启用者 alice 没有被抹掉** —— 在流水里
+    acts = [r["actor"] for r in KS.list_transitions(db_session, entity_type="strategy")
+            if r["kind"] == "transition" and r["to_status"] == "ACTIVE"]
+    assert "alice" in acts, "首次启用者从审计流水里消失了"
+    assert "bob" in acts and "carol" in acts
+
+
 def test_rollback_does_not_rewrite_history(db_session):
     """「**不改旧历史**」两层都守：① 不删不改审计流水；② 不改被回滚那一版的内容。"""
     kv = _draft(db_session)

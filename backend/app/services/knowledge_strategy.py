@@ -630,6 +630,14 @@ def _switch_active(db: Session, target: models.StrategyVersion, *, actor: str,
         current.status = "INACTIVE"
         db.flush()
     target.status = "ACTIVE"
+    # ⚠️ 两边的语义**不一样**，别混：
+    #   * 被切走的旧版：只改 status，``activated_by``/``activated_at`` **保留**
+    #     （"这一版当年是谁批准的"，清掉就等于没人批过）；
+    #   * 切上去的新版：``activated_by``/``activated_at`` 写成**这一次**的批准人与时间
+    #     （"**当前生效的这一版**是谁批准的"）。
+    # 所以"回滚到 v1"会让 v1 的 activated_by 变成回滚人 —— 那是对的：
+    # 现在生效的 v1 确实是这个人刚批回来的。而**首次**由谁启用并没有丢，
+    # 它在那条 kind='transition' 的流水里（每次启用都追加一条，append-only）。
     target.activated_by = actor
     target.activated_at = _now()
 
