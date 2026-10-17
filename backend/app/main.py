@@ -27,7 +27,8 @@ from .api import (analyses as analyses_api,
                   selection as selection_api,
                   selection_feedback as selection_feedback_api,
                   content_evidence as content_evidence_api,
-                  tags as tags_api, tasks as tasks_api, viral as viral_api)
+                  tags as tags_api, tasks as tasks_api,
+                  trace as trace_api, viral as viral_api)
 from .database import SessionLocal, engine
 
 setup_logging()  # 日志系统（P3-3）：控制台 + backend/logs/app.log
@@ -160,6 +161,11 @@ app.include_router(selection_feedback_api.router)
 # 这张表没有 ``video_count`` / ``content_score`` 列；搜索命中只进 ``search_hits``
 # 且永远 ``reference_only=true``。改分仍走 P8.3 的反馈包 + 店主回执。
 app.include_router(content_evidence_api.router)
+
+# P9.1 新增：全链路追溯（主 PRD §17 全链路完成定义末句「沿任一结果追溯全部输入版本」；
+# 验收 T36）。**只有 GET**，整条链只读重建 —— 追溯一旦能写，它就不再是证据。
+# 断链进 ``broken`` 不补；"未到货/未发布/窗口未成熟"进 ``waiting``，不是失败（手册 §13）。
+app.include_router(trace_api.router)
 
 # 媒体文件静态访问（仅本机）
 config.MEDIA_DIR.mkdir(parents=True, exist_ok=True)
