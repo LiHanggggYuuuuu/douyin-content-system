@@ -163,12 +163,21 @@ def test_trial_quota_floor_differs_from_round_on_small_samples():
 
     只对照 ceil 不够 —— 有人"顺手改成 round"看着更合理，而 4 条计划时 round 给 1，
     占比 25% > 20%，同样突破配额。
+
+    ⚠️ 本用例**必须调用 ``KS.trial_quota``**。
+    第一版写成了"自己用 ``math.floor``/``round`` 算一遍再比"，那是在验 Python 的取整语义，
+    跟实现一点关系都没有 —— 故障注入把它抓出来了：把实现改成 ``round``，本用例纹丝不动。
     """
-    diverge = [n for n in range(1, 200)
-               if round(n * KS.TRIAL_MAX_SHARE) != math.floor(n * KS.TRIAL_MAX_SHARE)]
-    assert diverge, "round 与 floor 处处相同 ⇒ 本对照是空跑"
-    assert 4 in diverge and 9 in diverge
-    assert round(4 * KS.TRIAL_MAX_SHARE) == 1 > math.floor(4 * KS.TRIAL_MAX_SHARE) == 0
+    for n in (4, 9):
+        # 实现给的是 floor
+        assert KS.trial_quota(n) == math.floor(n * KS.TRIAL_MAX_SHARE), \
+            f"n={n}：实现没走 floor"
+        # 而且**恰好不是** round 会给的值（否则两个取整方式在这里没分叉，本用例没意义）
+        assert KS.trial_quota(n) != round(n * KS.TRIAL_MAX_SHARE), \
+            f"n={n}：floor 与 round 在这里没分叉，本用例退化"
+    # 反过来说明分叉确实存在（4 条、9 条上 floor 比 round 少 1）
+    assert math.floor(4 * KS.TRIAL_MAX_SHARE) == 0 < round(4 * KS.TRIAL_MAX_SHARE) == 1
+    assert math.floor(9 * KS.TRIAL_MAX_SHARE) == 1 < round(9 * KS.TRIAL_MAX_SHARE) == 2
 
 
 # ================================================================ 2 纯函数：作用域互斥
@@ -1132,12 +1141,17 @@ def test_model_constraints_match_the_migration_literals():
     for v in M.LIFECYCLE_KINDS:
         assert f"'{v}'" in lt_ck
 
-    # 方向表本身：**没有反向边**（多写一条就等于替业主发明规则）
-    for src, dsts in M.KNOWLEDGE_TRANSITIONS.items():
-        assert "DRAFT" not in dsts or src == "RETIRED", f"{src} 出现了指向 DRAFT 的反向边"
+    # 方向表**整张钉住**：任何新增/删除一条边都必须是一次"判据驱动的行为变更"。
+    # ⚠️ 只验"没有指向 DRAFT 的反向边"是不够的 —— 给 DRAFT 加一条 `ACTIVE` 出口，
+    # 那条断言照样绿（故障注入实测的教训）。方向表必须逐条对齐。
+    assert M.KNOWLEDGE_TRANSITIONS == {
+        "DRAFT": ("TRIAL", "RETIRED"),
+        "TRIAL": ("ACTIVE", "RETIRED"),
+        "ACTIVE": ("RETIRED",),
+        "RETIRED": (),
+    }, "状态机方向表被改动 —— 若确属判据驱动，请连本断言一起改并在报告里写明"
     assert M.KNOWLEDGE_TRANSITIONS["RETIRED"] == ()
     assert M.KNOWLEDGE_TRANSITIONS["ACTIVE"] == ("RETIRED",)
-    # 反向对照：若把 ACTIVE 的方向表改成能回 TRIAL，上面那条必须红
     assert "TRIAL" not in M.KNOWLEDGE_TRANSITIONS["ACTIVE"]
 
 
