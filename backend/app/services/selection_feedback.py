@@ -78,8 +78,13 @@ _SQL_KEY_TOKENS = frozenset({
     "exec", "execute", "subprocess", "eval",
 })
 
-#: ``FIX_DIMENSION`` 的参数键（与 ``dao.fix_product_dimension`` 的签名一一对应）。
-_FIX_DIMENSION_KEYS = frozenset({"dim", "new_score"})
+#: ``FIX_DIMENSION`` 的参数键。``dim``/``new_score`` 与
+#: ``dao.fix_product_dimension`` 的签名一一对应；``basis`` 是**本批（P8.4/T34）新增**：
+#: 「任何评分修订都需**明确依据**及店主确认」—— ``reason`` 是给人看的说明，
+#: ``basis`` 是**可核对的证据引用**（``[{kind, id}]``）。二者不是一回事。
+#: ⚠️ 应用器**不**把 ``basis`` 喂给 ``dao``（它只读 ``dim``/``new_score``），
+#: 依据留在包里与回执里，供事后追。
+_FIX_DIMENSION_KEYS = frozenset({"dim", "new_score", "basis"})
 #: ``SET_STATUS`` 的参数键（与 ``dao.update_product_status`` 对应）。
 _SET_STATUS_KEYS = frozenset({"status"})
 #: ``RETRACT`` / ``RECOVER`` 的参数键（只要理由，理由在 action 顶层）。
@@ -198,6 +203,40 @@ def assert_no_sql(payload: Any) -> None:
 
 
 # ================================================================ 动作校验
+def validate_basis(basis: Any, *, where: str = "basis") -> list[dict]:
+    """校验**证据引用**：非空数组，每条是 ``{kind, id}`` 且两者都非空。
+
+    这是 T34「任何评分修订都需**明确依据**」的落点。为什么不能只靠 ``reason``：
+
+    * ``reason`` 是一句话（"样本够了"），事后**无法核对**它指的是哪次分析、哪个窗口；
+    * ``basis`` 是 ``[{"kind": "analysis_run", "id": "..."}]``，能一路回到
+      ``analysis_runs`` 的冻结输入与指标窗口。
+
+    ``kind`` 不设白名单：证据种类会随阶段增长（分析运行 / 指标快照 / 本店内容证据 /
+    反馈回执…），现在锁死取值域只会逼着下一个人来改判据；但 ``kind`` 与 ``id``
+    **都必须非空**，"空引用"没有意义。
+    """
+    if not isinstance(basis, (list, tuple)) or not basis:
+        raise FeedbackError(
+            "INSUFFICIENT_BASIS", f"{where} 为空",
+            "T34：评分修订必须给出可核对的证据引用（[{kind, id}]）；"
+            "一句话的 reason 只算说明，不算依据")
+    out: list[dict] = []
+    for j, item in enumerate(basis):
+        if not isinstance(item, dict):
+            raise FeedbackError("INVALID_FIELD", f"{where}[{j}] 不是对象",
+                                '每条证据引用形如 {"kind": "...", "id": "..."}')
+        kind = str(item.get("kind") or "").strip()
+        ident = str(item.get("id") or "").strip()
+        if not kind or not ident:
+            raise FeedbackError(
+                "INSUFFICIENT_BASIS",
+                f"{where}[{j}] 的 kind/id 有空值：kind={kind!r} id={ident!r}",
+                "空的证据引用等于没有依据")
+        out.append({"kind": kind, "id": ident})
+    return out
+
+
 def validate_actions(actions: Sequence[dict], *, mapped_products: set[str],
                      mapped_source_records: dict[str, set[str]] | None = None) -> list[dict]:
     """逐条校验建议动作，返回**规范化副本**。
@@ -210,8 +249,9 @@ def validate_actions(actions: Sequence[dict], *, mapped_products: set[str],
        指向 B（未映射）源记录的改分动作，应用器就会去改一个"不知道是谁"的商品；
     4. ``params`` 的键必须与该动作类型允许的键**完全一致**（不多不少）⇒ 应用器不会
        静默丢掉它没实现的参数；
-    5. 非 ``NO_CHANGE`` 的动作必须有非空 ``reason`` ⇒ "为什么改"不能空着
-       （T34「任何评分修订都需明确依据」）。
+    5. 非 ``NO_CHANGE`` 的动作必须有非空 ``reason`` ⇒ "为什么改"不能空着；
+    6. **``FIX_DIMENSION`` 必须带非空 ``basis``（证据引用）** ⇒ T34「任何评分修订都需
+       **明确依据**」。``reason`` 是一句话，``basis`` 是能回去核对的 ``{kind, id}``。
     """
     out: list[dict] = []
     for i, raw in enumerate(actions or []):
@@ -246,6 +286,8 @@ def validate_actions(actions: Sequence[dict], *, mapped_products: set[str],
             raise FeedbackError(
                 "INVALID_FIELD", f"{atype} 缺 reason",
                 "T34「任何评分修订都需明确依据及店主确认」—— 依据不能空着")
+        if atype == "FIX_DIMENSION":
+            validate_basis(params.get("basis"), where=f"proposed_actions[{i}].params.basis")
         srid = raw.get("source_record_id")
         if atype != "NO_CHANGE":
             if not srid:

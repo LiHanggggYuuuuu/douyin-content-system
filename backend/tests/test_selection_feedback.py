@@ -214,7 +214,7 @@ def test_action_validation_is_strict_on_all_four_axes():
     mapped = {"p-1"}
     ok = SF.validate_actions(
         [{"action_type": "FIX_DIMENSION", "product_id": "p-1", "source_record_id": "SRC-1",
-          "params": {"dim": "内容", "new_score": 8}, "reason": "店主复核"}],
+          "params": {"dim": "内容", "new_score": 8, "basis": [{"kind": "analysis_run", "id": "run-1"}]}, "reason": "店主复核"}],
         mapped_products=mapped)
     assert ok[0]["action_type"] == "FIX_DIMENSION"
     assert ok[0]["requires_owner_confirmation"] is True
@@ -222,14 +222,27 @@ def test_action_validation_is_strict_on_all_four_axes():
     cases = [
         ({"action_type": "RUN_SQL", "product_id": "p-1", "params": {}}, "INVALID_FIELD"),
         ({"action_type": "FIX_DIMENSION", "product_id": "p-9",
-          "params": {"dim": "内容", "new_score": 8}, "reason": "x"}, "UNMAPPED_PRODUCT"),
+          "params": {"dim": "内容", "new_score": 8, "basis": [{"kind": "analysis_run", "id": "run-1"}]}, "reason": "x"}, "UNMAPPED_PRODUCT"),
         ({"action_type": "FIX_DIMENSION", "product_id": "p-1", "source_record_id": "SRC-1",
-          "params": {"dim": "内容"}, "reason": "x"}, "INVALID_FIELD"),
+          "params": {"dim": "内容", "basis": [{"kind": "analysis_run", "id": "run-1"}]}, "reason": "x"}, "INVALID_FIELD"),
         ({"action_type": "FIX_DIMENSION", "product_id": "p-1", "source_record_id": "SRC-1",
-          "params": {"dim": "内容", "new_score": 8, "force": True},
+          "params": {"dim": "内容", "new_score": 8, "force": True,
+                     "basis": [{"kind": "analysis_run", "id": "run-1"}]},
           "reason": "x"}, "INVALID_FIELD"),
         ({"action_type": "FIX_DIMENSION", "product_id": "p-1", "source_record_id": "SRC-1",
-          "params": {"dim": "内容", "new_score": 8}, "reason": ""}, "INVALID_FIELD"),
+          "params": {"dim": "内容", "new_score": 8, "basis": [{"kind": "analysis_run", "id": "run-1"}]}, "reason": ""}, "INVALID_FIELD"),
+        # P8.4 / T34：「任何评分修订都需**明确依据**」⇒ 改分动作的 params 里
+        # **必须**有非空 basis（证据引用），只有一句 reason 不算依据。
+        ({"action_type": "FIX_DIMENSION", "product_id": "p-1", "source_record_id": "SRC-1",
+          "params": {"dim": "内容", "new_score": 8}, "reason": "样本够了"},
+         "INVALID_FIELD"),
+        ({"action_type": "FIX_DIMENSION", "product_id": "p-1", "source_record_id": "SRC-1",
+          "params": {"dim": "内容", "new_score": 8, "basis": []}, "reason": "样本够了"},
+         "INSUFFICIENT_BASIS"),
+        ({"action_type": "FIX_DIMENSION", "product_id": "p-1", "source_record_id": "SRC-1",
+          "params": {"dim": "内容", "new_score": 8,
+                     "basis": [{"kind": "analysis_run", "id": "  "}]},
+          "reason": "样本够了"}, "INSUFFICIENT_BASIS"),
         ({"action_type": "SET_STATUS", "product_id": "p-1",
           "params": {"status": "REJECTED"}, "reason": "x"}, "INVALID_FIELD"),
     ]
@@ -300,7 +313,7 @@ def test_unmapped_source_record_never_produces_an_action(db_session):
         _export(db_session, product, run, actions=[
             {"action_type": "FIX_DIMENSION", "product_id": product.id,
              "source_record_id": "SRC-404",
-             "params": {"dim": "内容", "new_score": 8}, "reason": "x"}])
+             "params": {"dim": "内容", "new_score": 8, "basis": [{"kind": "analysis_run", "id": "run-1"}]}, "reason": "x"}])
     assert ei.value.code == "UNMAPPED_PRODUCT"
 
 
@@ -561,62 +574,15 @@ def test_model_constraints_mirror_the_migration(db_session):
     字符串比对是**空跑**（批 2 实测）。正解：真跑一遍 ``upgrade()``，捕获它交给
     ``op.create_table`` 的约束对象，比 ``sqltext``。
     """
-    import importlib.util
-
     from app import models as M
+
+    from migration_probe import capture_create_table, check_constraints
 
     ver_dir = Path(__file__).resolve().parent.parent / "alembic" / "versions"
     target = next(ver_dir.glob("p8c3f0e0d0b1_*.py"))
 
-    spec = importlib.util.spec_from_file_location("p8c3_mig", target)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)  # type: ignore[union-attr]
-
-    captured: list = []
-
-    class _Op:
-        @staticmethod
-        def get_bind():
-            class _B:
-                @staticmethod
-                def execute(*a, **k):
-                    return None
-            return _B()
-
-        @staticmethod
-        def create_table(name, *cols, **kw):
-            captured.append((name, cols, kw))
-
-        @staticmethod
-        def create_index(*a, **k):
-            return None
-
-    class _SAProxy:
-        """只替换 ``inspect``（让它以为表不存在），其余属性转发真 sqlalchemy。
-
-        迁移里还用了 ``sa.Column`` / ``sa.JSON`` / ``sa.UniqueConstraint`` ——
-        换成一个"什么都拦"的假对象，`upgrade()` 根本跑不起来，这条跨层用例就会变成
-        "因为我拦坏了所以它没报错"（假绿）。
-        """
-
-        @staticmethod
-        def inspect(bind):
-            class _I:
-                @staticmethod
-                def has_table(name):
-                    return False
-            return _I()
-
-        def __getattr__(self, name):
-            import sqlalchemy as _real
-            return getattr(_real, name)
-
-    orig_op, orig_sa = mod.op, mod.sa
-    mod.op, mod.sa = _Op, _SAProxy()
-    try:
-        mod.upgrade()
-    finally:
-        mod.op, mod.sa = orig_op, orig_sa
+    # 探针收在 ``tests/migration_probe.py``（P8.4 起复用同一份，不复制第二份）。
+    captured = capture_create_table(target)
 
     assert len(captured) == 1, captured
     name, cols, kw = captured[0]
@@ -631,7 +597,7 @@ def test_model_constraints_mirror_the_migration(db_session):
     # 的**位置参数**，不在 ``**kw`` 里 —— 从 ``kw["args"]`` 找会永远找到空集，
     # 那样"约束名字一致"就成了两个空集的相等（假绿）。
     migration_checks = {c.name: norm(c.sqltext)
-                        for c in _migration_check_constraints(cols) if c.name}
+                        for c in check_constraints(cols) if c.name}
 
     model_checks = {c.name: norm(c.sqltext)
                     for c in M.SelectionFeedback.__table__.constraints
@@ -653,15 +619,6 @@ def test_model_constraints_mirror_the_migration(db_session):
     assert tampered != model_checks
     assert tampered["ck_selection_feedback_status"] != migration_checks[
         "ck_selection_feedback_status"], "改了一个取值仍判为一致 ⇒ 比对方式太松"
-
-
-def _migration_check_constraints(items: list) -> list:
-    """从 ``op.create_table`` 的**位置参数**里挑出 CheckConstraint。"""
-    out = []
-    for item in items:
-        if type(item).__name__ == "CheckConstraint":
-            out.append(item)
-    return out
 
 
 # ================================================================ 5. HTTP 层
@@ -747,7 +704,7 @@ def test_http_rejects_action_with_unmapped_product(client, db_session):
         "analysis_ids": [run.id], "product_ids": [product.id],
         "actions": [{"action_type": "FIX_DIMENSION", "product_id": product.id,
                      "source_record_id": "SRC-404",
-                     "params": {"dim": "内容", "new_score": 8}, "reason": "x"}],
+                     "params": {"dim": "内容", "new_score": 8, "basis": [{"kind": "analysis_run", "id": "run-1"}]}, "reason": "x"}],
         "write_files": False})
     assert r.status_code == 422, r.text
     assert r.json()["detail"]["code"] == "UNMAPPED_PRODUCT"
@@ -869,7 +826,7 @@ def test_applier_uses_business_functions_and_writes_review_logs(tmp_path, db_ses
     fb = _export(db_session, product, run, actions=[
         {"action_type": "FIX_DIMENSION", "product_id": product.id,
          "source_record_id": "SRC-1",
-         "params": {"dim": "内容", "new_score": 9},
+         "params": {"dim": "内容", "new_score": 9, "basis": [{"kind": "analysis_run", "id": "run-1"}]},
          "reason": "店主复核：实测内容表现更好"}])["feedback"]
 
     package = {"feedback_id": fb["id"], "schema_version": fb["schema_version"],
@@ -909,7 +866,7 @@ def test_applier_is_idempotent_at_the_source_db(tmp_path, db_session):
     fb = _export(db_session, product, run, actions=[
         {"action_type": "FIX_DIMENSION", "product_id": product.id,
          "source_record_id": "SRC-1",
-         "params": {"dim": "内容", "new_score": 9}, "reason": "第一次"}])["feedback"]
+         "params": {"dim": "内容", "new_score": 9, "basis": [{"kind": "analysis_run", "id": "run-1"}]}, "reason": "第一次"}])["feedback"]
     package = {"feedback_id": fb["id"], "schema_version": fb["schema_version"],
                "source_links": fb["source_links"],
                "proposed_actions": fb["proposed_actions"]}
@@ -947,7 +904,7 @@ def test_applier_skips_unmapped_even_if_package_claims_it(tmp_path, db_session):
                           "content_product_id": "p-1", "mapping_status": "UNMAPPED"}],
         "proposed_actions": [{"action_type": "FIX_DIMENSION", "product_id": "p-1",
                               "source_record_id": "SRC-2",
-                              "params": {"dim": "内容", "new_score": 9},
+                              "params": {"dim": "内容", "new_score": 9, "basis": [{"kind": "analysis_run", "id": "run-1"}]},
                               "reason": "伪造的未映射动作"}],
     }
     receipt = applier.apply_package(package, db_path=sel_db, actor="owner")

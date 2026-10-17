@@ -2344,3 +2344,125 @@ class SelectionFeedback(Base):
             "receipt_at": _iso(self.receipt_at),
             "created_by": self.created_by, "created_at": _iso(self.created_at),
         }
+
+# ------------------------------------------------- 本店内容证据（T34 并列区）
+#: 证据状态。与 ``selection_feedback.status`` 是两回事：那条是"包发出去/回执收回来"，
+#: 这条是"这份本店证据录进来/店主确认过"。
+EVIDENCE_STATUSES: tuple[str, ...] = ("DRAFT", "CONFIRMED")
+#: 可拍性建议的取值域。**没有** "SCORE" —— 可拍性只出建议，不出分。
+SHOOTABILITY_VERDICTS: tuple[str, ...] = (
+    "SHOOTABLE", "NEEDS_RESHOOT", "NOT_SHOOTABLE", "UNKNOWN")
+#: 本店证据**并列于**哪两个原口径字段（T34：「两种证据均不覆盖原'同款视频数量'口径」）。
+#: 这个元组是**只读声明**：它说明"我们并列在哪两个字段旁边"，
+#: 而不是"我们可以写这两个字段"。
+PARALLEL_FIELDS: tuple[str, ...] = ("video_count", "content_score")
+EVIDENCE_SCHEMA_VERSION: str = "content-evidence/1"
+
+
+class ContentEvidence(Base):
+    """本店内容证据（T34；主 PRD §12 L-04「引入并列'本店内容证据'字段」）。
+
+    L-04 原文：
+
+        不得把"采到30条视频"转换为全平台video_count，不把内容分和同一份反馈
+        重复加权，也不因单条低播放自动拒绝商品。首版保留原评分，引入并列
+        "本店内容证据"字段；积累真实数据后再由设计者制定评分改版。
+
+    T34 原文：
+
+        发现搜索命中 300 条，但无法确认同款视频数；同时有 2 条自有发布观察。
+        两种证据均不覆盖原"同款视频数量"口径；建议可拍性和内容表现另列，
+        任何评分修订都需明确依据及店主确认。
+
+    ⚠️ **本表刻意没有 `video_count` / `same_video_count` / `content_score` 任何一列。**
+    这不是省事，是**结构性保证**：内容侧**没有地方**可以写"同款视频数量"或"内容分"，
+    所以"不覆盖原口径"不依赖任何人记得别写。三条用例钉住它（模型层 / 库层 / 服务层）。
+
+    ⚠️ **搜索命中只作参照**：`search_hit_count` 与 `own_publication_count` 是
+    **两个不同的事实**，分别落在两列。前者永远带 `search_hits.reference_only=true`
+    与 `same_video_confirmed=false` —— 因为搜索命中**不是**同款视频数（T34 的前提
+    就是"命中 300 条也无法确认同款视频数"）。
+    """
+
+    __tablename__ = "content_evidence"
+    __table_args__ = (
+        # 同一份输入只留一行（重算得到同一行，不刷一堆副本）。
+        UniqueConstraint("evidence_hash", name="uq_content_evidence_hash"),
+        Index("ix_content_evidence_product", "product_id", "created_at"),
+        CheckConstraint("own_publication_count >= 0",
+                        name="ck_content_evidence_pub_count_non_negative"),
+        CheckConstraint("search_hit_count IS NULL OR search_hit_count >= 0",
+                        name="ck_content_evidence_hit_count_non_negative"),
+        CheckConstraint("status IN ('" + "','".join(EVIDENCE_STATUSES) + "')",
+                        name="ck_content_evidence_status"),
+        # 「并列」是硬要求：少于两条就不叫并列，而是"替换"。
+        CheckConstraint("parallel_field_count >= 2",
+                        name="ck_content_evidence_parallel_count"),
+        CheckConstraint("length(evidence_hash) = 64",
+                        name="ck_content_evidence_hash_len"),
+        # 与 selection_feedback 同一条方向：确认状态必须说得出谁、什么时候。
+        CheckConstraint(
+            "status <> 'CONFIRMED' OR (confirmed_by IS NOT NULL AND confirmed_at IS NOT NULL)",
+            name="ck_content_evidence_confirmed_present"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    schema_version: Mapped[str] = mapped_column(
+        String(32), default=EVIDENCE_SCHEMA_VERSION)
+    #: 内容侧商品 id（契约 §3 ``content_products.id``）。
+    product_id: Mapped[str] = mapped_column(String(36))
+    #: 规格；None 表示"商品级证据"（没有分规格自有的发布）。
+    variant_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    #: **语义指纹**（不含 id/时间/状态）。唯一 ⇒ 重算不产生副本。
+    evidence_hash: Mapped[str] = mapped_column(String(64))
+
+    #: **自有发布观察条数**（T34 里的"2 条"）。只数归到本商品的发布。
+    own_publication_count: Mapped[int] = mapped_column(Integer, default=0)
+    publication_ids: Mapped[list] = mapped_column(JSON, default=list)
+    #: 取数窗口 ``{start, end, scope, source_cutoff_at}``。
+    window: Mapped[dict] = mapped_column(JSON, default=dict)
+    #: **内容表现**（另列）：Σ 分子/Σ 分母 + 每条发布的可用性；缺就写 null，不写 0。
+    performance: Mapped[dict] = mapped_column(JSON, default=dict)
+    #: **可拍性建议**（另列）：``{verdict, reasons[], missing_shots[]}``。
+    shootability: Mapped[dict] = mapped_column(JSON, default=dict)
+    #: **搜索命中**（只作参照）：``{count, channel, captured_at,
+    #: same_video_confirmed: false, reference_only: true, note}``。
+    search_hits: Mapped[dict] = mapped_column(JSON, default=dict)
+    search_hit_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    #: 并列声明（``PARALLEL_FIELDS`` 的内容），配 ``parallel_field_count`` 供库层校验。
+    parallel_to: Mapped[list] = mapped_column(JSON, default=list)
+    parallel_field_count: Mapped[int] = mapped_column(Integer, default=0)
+    #: 证据引用 ``[{kind, id}]``：这条证据是**从哪来的**。
+    basis: Mapped[list] = mapped_column(JSON, default=list)
+    #: 建议修订（**只是建议**）：``{dim, new_score, basis[], status, proposed_by,
+    #: proposed_at}``。真正改分要走 ``selection_feedback`` 的 ``FIX_DIMENSION``
+    #: 动作 + 店主回执（见 ``services/selection_feedback.py``）。
+    revision: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+    status: Mapped[str] = mapped_column(String(16), default="DRAFT")
+    confirmed_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "schema_version": self.schema_version,
+            "evidence_hash": self.evidence_hash,
+            "product_id": self.product_id, "variant_id": self.variant_id,
+            "own_publication_count": self.own_publication_count,
+            "publication_ids": list(self.publication_ids or []),
+            "window": dict(self.window or {}),
+            "performance": dict(self.performance or {}),
+            "shootability": dict(self.shootability or {}),
+            "search_hits": dict(self.search_hits or {}),
+            "parallel_to": list(self.parallel_to or []),
+            "basis": list(self.basis or []),
+            "revision": dict(self.revision) if self.revision else None,
+            "status": self.status,
+            "confirmed_by": self.confirmed_by,
+            "confirmed_at": _iso(self.confirmed_at),
+            "created_by": self.created_by, "created_at": _iso(self.created_at),
+        }
+

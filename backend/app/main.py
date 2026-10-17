@@ -26,6 +26,7 @@ from .api import (analyses as analyses_api,
                   publish as publish_api, renders as renders_api,
                   selection as selection_api,
                   selection_feedback as selection_feedback_api,
+                  content_evidence as content_evidence_api,
                   tags as tags_api, tasks as tasks_api, viral as viral_api)
 from .database import SessionLocal, engine
 
@@ -154,6 +155,11 @@ app.include_router(knowledge_strategy_api.router)
 # §3 ``selection_feedback``；验收 T33）。内容侧**只导出证据、只接收回执** ——
 # 对 ``selection.db`` 一次也不写（应用发生在选品侧，走 ``db.dao`` 既有业务函数）。
 app.include_router(selection_feedback_api.router)
+
+# P8.4 新增：本店内容证据（主 PRD §12 L-04 第二段；验收 T34）。**并列、不覆盖** ——
+# 这张表没有 ``video_count`` / ``content_score`` 列；搜索命中只进 ``search_hits``
+# 且永远 ``reference_only=true``。改分仍走 P8.3 的反馈包 + 店主回执。
+app.include_router(content_evidence_api.router)
 
 # 媒体文件静态访问（仅本机）
 config.MEDIA_DIR.mkdir(parents=True, exist_ok=True)
