@@ -469,13 +469,14 @@ def allocate_trial_plans(db: Session, *, knowledge_version_id: str,
 
     配额口径（**每一步都留痕**，被拒的计划逐条给出原因）：
 
-    * 分母 = 本次提交的**去重后**计划条数；
+    * 分母 = 本次提交中**真实存在**的计划条数（去重后；幽灵 id 不计入）；
     * ``quota = floor(分母 × 20%)``；
     * 计划必须**真的存在**于 ``edit_plans``（否则 ``MISSING_PLAN``）——
       不给"不存在的计划"发配额，否则配额会被空转消耗掉；
     * 取前 ``quota`` 条（按 plan_id 排序，**确定性**），其余 ``OVER_QUOTA``。
 
     ⚠️ 不存在的计划**不会被静默丢弃**：它们在 ``rejected`` 里逐条报出来。
+    ⚠️ 幽灵 id **也不进分母**：否则"多写几个假 id"就能把 20% 灌到 33%（见下面的注释）。
     """
     kv = db.get(models.KnowledgeVersion, knowledge_version_id)
     if kv is None:
@@ -500,8 +501,12 @@ def allocate_trial_plans(db: Session, *, knowledge_version_id: str,
     eligible = sorted([p for p in unique if p in known])
     missing = sorted([p for p in unique if p not in known])
 
-    total = len(unique)                 # 分母用"提交了多少条"（含不存在的）——
-    quota = trial_quota(total)          # 用 eligible 当分母会让配额随"写错 id"而变大。
+    total = len(unique)                 # 提交了多少条去重后的 id（含不存在的，供对账）
+    # ⚠️ 分母必须是**真实计划数**（eligible），**不是**提交条数。
+    # 若拿提交条数当分母，调用方就能靠**塞不存在的 id 把配额灌大**：
+    # 12 条真计划 + 8 个幽灵 id ⇒ floor(20×0.20) = 4，而 4/12 ≈ 33% > 20%。
+    # 幽灵 id 不是"新内容计划"，它不该进入分母。
+    quota = trial_quota(len(eligible))
     accepted = eligible[:quota]
     over = eligible[quota:]
 

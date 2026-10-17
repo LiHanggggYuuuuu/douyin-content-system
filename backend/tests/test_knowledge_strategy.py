@@ -356,6 +356,13 @@ def test_trial_and_active_require_actor_and_scope(db_session):
                                 reason="没说是谁批的")
     assert ei.value.code == "APPROVAL_REQUIRED"
 
+    # 空串也算"没人批"（空串不是 NULL，数据库那条 CHECK 拦不住它）
+    with pytest.raises(KS.StrategyError) as ei:
+        KS.transition_knowledge(db_session, knowledge_version_id=kv["id"],
+                                to_status="TRIAL", scope=dict(SCOPE_A),
+                                reason="空名字", actor="")
+    assert ei.value.code == "APPROVAL_REQUIRED"
+
     with pytest.raises(KS.StrategyError) as ei:
         KS.transition_knowledge(db_session, knowledge_version_id=kv["id"],
                                 to_status="TRIAL", scope={},
@@ -596,27 +603,43 @@ def test_trial_allocation_requires_a_trial_knowledge(db_session):
 def test_trial_allocation_reports_missing_and_duplicate_plans(db_session):
     """不存在的计划**不被静默丢弃**；重复提交也不占两次配额。
 
-    "静默丢弃"是最阴的一种：它让配额账面上没超，实际已经发出去过。
+    ★ 更要紧的一条：**幽灵 id 不得进入配额分母**。
+    若分母取"提交了多少条"，调用方只要多写几个不存在的 id 就能把配额灌大 ——
+    9 条真计划 + 11 个幽灵 id ⇒ floor(20×0.20) = 4，而 4/9 ≈ 44% > 20%，配额形同虚设。
     """
     kv = _draft(db_session)
     KS.transition_knowledge(db_session, knowledge_version_id=kv["id"], to_status="TRIAL",
                             scope=dict(SCOPE_A), reason="ok", actor="alice")
 
-    real = _make_plans(db_session, 20)
-    ghost = "plan-does-not-exist"
-    submitted = real[:12] + [ghost] + [real[0]]      # 13 条去重后 → 12 真 + 1 幽灵
+    real = _make_plans(db_session, 9)
+    ghosts = [f"ghost-{i:02d}" for i in range(11)]
+    submitted = real + ghosts                       # 9 真 + 11 幽灵
     out = KS.allocate_trial_plans(db_session, knowledge_version_id=kv["id"],
                                   plan_ids=submitted, actor="alice")
 
-    assert out["total_submitted"] == 13, "分母 = 去重后的提交条数"
-    assert out["quota"] == 2, "floor(13 × 0.20) = 2"
-    assert out["duplicates"] == [real[0]]
+    assert out["total_submitted"] == 20, "提交条数要如实报出来（供对账）"
+    assert out["eligible"] == 9, "只有 9 条是真的计划"
+    assert out["quota"] == 1, "分母取 eligible：floor(9 × 0.20) = 1；取 20 就会变成 4"
+    assert len(out["accepted"]) == 1
+    assert out["accepted"][0] in real, "幽灵 id 不该被拿去分配"
+
     reasons = {r["plan_id"]: r["reason"] for r in out["rejected"]}
-    assert reasons[ghost] == KS.REJECT_MISSING_PLAN, "幽灵计划必须逐条报出来"
-    assert ghost not in out["accepted"]
-    assert len(out["accepted"]) == 2
-    # 幽灵计划**不消耗**配额：accepted 全是真的计划
-    assert all(pid in real for pid in out["accepted"])
+    for g in ghosts:
+        assert reasons[g] == KS.REJECT_MISSING_PLAN, f"幽灵 {g} 没被逐条报出来"
+    assert len([r for r in out["rejected"] if r["reason"] == KS.REJECT_OVER_QUOTA]) == 8
+
+    # **反向对照**：同一批真计划，多塞幽灵 id **不会**让配额变大（这才是配额的意义）
+    clean = KS.allocate_trial_plans(db_session, knowledge_version_id=kv["id"],
+                                    plan_ids=real, actor="alice")
+    assert clean["quota"] == out["quota"] == 1, \
+        "塞幽灵 id 让配额从 1 变成更多 —— 20% 被绕过了"
+
+    # 重复提交同一条：只算一次，且**不静默**（duplicates 里报出来）
+    dup = KS.allocate_trial_plans(db_session, knowledge_version_id=kv["id"],
+                                  plan_ids=real[:2] + [real[0]], actor="alice")
+    assert dup["duplicates"] == [real[0]]
+    assert dup["total_submitted"] == 2
+    assert dup["quota"] == 0, "floor(2 × 0.20) = 0"
 
 
 # ================================================================ 9 服务层：策略版本
@@ -698,6 +721,29 @@ def test_activate_rejects_unactivated_knowledge(db_session):
     out = KS.activate_strategy(db_session, strategy_version_id=s["id"],
                                expected_current_id=None, actor="alice")
     assert out["strategy"]["status"] == "ACTIVE"
+
+
+def test_activate_requires_a_non_empty_actor(db_session):
+    """``actor=""`` 也算"没人批"。空串不是人 —— 落进审计流水就是一条查不到责任人的记录。
+
+    ⚠️ 这条不能只靠数据库的 ``activated_by IS NOT NULL``：空串**不是 NULL**，
+    约束拦不住它。服务层必须自己拒。
+    """
+    kv = _draft(db_session)
+    _activate_knowledge(db_session, kv["id"])
+    s = KS.create_strategy(db_session, parameters={"ranking": ["likes"]},
+                           knowledge_version_ids=[kv["id"]])
+
+    with pytest.raises(KS.StrategyError) as ei:
+        KS.activate_strategy(db_session, strategy_version_id=s["id"],
+                             expected_current_id=None, actor="")
+    assert ei.value.code == "APPROVAL_REQUIRED"
+    assert KS.effective_parameters(db_session) is None, "空 actor 竟然切换成功"
+
+    # **反向对照**：给了真名字就过
+    out = KS.activate_strategy(db_session, strategy_version_id=s["id"],
+                               expected_current_id=None, actor="alice")
+    assert out["strategy"]["activated_by"] == "alice"
 
 
 def test_switch_active_keeps_previous_activation_facts(db_session):
@@ -964,6 +1010,88 @@ def test_active_strategy_without_actor_is_rejected_by_the_database():
     insert("s-old", 2, "INACTIVE", "alice")
     # 反向：ACTIVE 且有启用人 —— 写得进
     insert("s-live", 3, "ACTIVE", "bob")
+
+
+def test_model_check_constraints_have_a_twin_in_the_migration(monkeypatch):
+    """**跨层漂移检测**：模型上有的每条 CHECK，迁移**实际建出来的**必须一模一样。
+
+    为什么非有这条：测试库走 **alembic 迁移** 建表 ⇒ 库里那句 CHECK 来自**迁移字面量**；
+    而 ``models.py`` 的 ``__table_args__`` 只在 ``create_all`` 场景生效。
+    所以"只改模型、不改迁移"这个漂移方向，**任何撞库的用例都看不见** ——
+    库里的约束还是旧的，照样拦得住，用例全绿，而两份定义已经分叉了。
+
+    ⚠️ 不能拿迁移**源码**做字符串比对：那里的取值是 ``_in_list("status", _KNOWLEDGE_STATUSES)``
+    在**运行时**拼出来的，源码里根本没有那句 SQL。所以这里**真跑一遍 ``upgrade()``**，
+    把 ``op.create_table`` 收到的约束对象捕获下来 —— 比的是"迁移实际会建出什么"。
+    """
+    import importlib.util
+    from pathlib import Path
+
+    import sqlalchemy as sa
+
+    from app import models as M
+
+    ver = Path(__file__).resolve().parent.parent / "alembic" / "versions"
+    target = next(ver.glob("p8b2k0n0o0w1_*.py"))
+    spec = importlib.util.spec_from_file_location("_p8b2_ddl_probe", target)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    captured: dict[str, list] = {}
+
+    class _Insp:
+        def has_table(self, name):        # 假装库是空的 ⇒ 三张表都会走建表分支
+            return False
+
+    class _Op:
+        def get_bind(self):
+            return object()
+
+        def create_table(self, name, *args, **kwargs):
+            captured[name] = list(args)
+
+        def create_index(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(mod, "op", _Op())
+    monkeypatch.setattr(sa, "inspect", lambda bind: _Insp())
+    mod.upgrade()                          # 跑**迁移自己的代码**，不是我们猜的字符串
+
+    def checks(args) -> dict[str, str]:
+        return {c.name: re.sub(r"\s+", " ", str(c.sqltext)).strip()
+                for c in args if isinstance(c, sa.CheckConstraint)}
+
+    table_of = {"knowledge_versions": M.KnowledgeVersion,
+                "strategy_versions": M.StrategyVersion,
+                "lifecycle_transitions": M.LifecycleTransition}
+
+    for tname, cls in table_of.items():
+        assert tname in captured, f"迁移 upgrade() 没建 {tname} —— 捕获失败，本用例会变成空跑"
+        mig = checks(captured[tname])
+        mdl = {c.name: re.sub(r"\s+", " ", str(c.sqltext)).strip()
+               for c in cls.__table__.constraints
+               if isinstance(c, sa.CheckConstraint)}
+
+        assert set(mig) == set(mdl), (
+            f"{tname} 的 CHECK 集合两侧不一致："
+            f"只在迁移={sorted(set(mig) - set(mdl))} 只在模型={sorted(set(mdl) - set(mig))}")
+        for name in sorted(mig):
+            assert mig[name] == mdl[name], (
+                f"{tname}.{name} 两侧表达式不同：\n  迁移={mig[name]!r}\n  模型={mdl[name]!r}")
+
+    # **反向对照**：篡改迁移的一个取值，上面的等值断言必须抓得到 ——
+    # 证明比对的是**语句内容**，不是"名字对上就算过"。
+    tampered = dict(captured)
+    rows = []
+    for a in tampered["knowledge_versions"]:
+        if isinstance(a, sa.CheckConstraint) and a.name == "ck_knowledge_versions_status":
+            rows.append(sa.CheckConstraint("status IN ('DRAFT','TRIAL','ACTIVE')",
+                                           name=a.name))
+        else:
+            rows.append(a)
+    assert checks(rows)["ck_knowledge_versions_status"] != \
+        checks(captured["knowledge_versions"])["ck_knowledge_versions_status"], \
+        "删掉一个取值后两次结果相同 ⇒ 本用例的比对是空跑"
 
 
 def test_model_constraints_match_the_migration_literals():
