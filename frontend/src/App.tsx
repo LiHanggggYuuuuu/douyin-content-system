@@ -1,10 +1,12 @@
 import { useState } from "react";
+import ActionReceipts from "./pages/ActionReceipts";
 import AssetLibrary from "./pages/AssetLibrary";
 import ContentBriefs from "./pages/ContentBriefs";
 import DataCenter from "./pages/DataCenter";
 import DiscoveryPool from "./pages/DiscoveryPool";
 import EditingCenter from "./pages/EditingCenter";
 import ErrorBoundary from "./ErrorBoundary";
+import HandoverList from "./pages/HandoverList";
 import JobCenter from "./pages/JobCenter";
 import MetricsImport from "./pages/MetricsImport";
 import MultimodalBreakdown from "./pages/MultimodalBreakdown";
@@ -12,6 +14,7 @@ import ProductFacts from "./pages/ProductFacts";
 import RenderReview from "./pages/RenderReview";
 import SelectionBridge from "./pages/SelectionBridge";
 import TagWorkspace from "./pages/TagWorkspace";
+import TraceChain from "./pages/TraceChain";
 import ViralCenter from "./pages/ViralCenter";
 
 type Page =
@@ -27,7 +30,10 @@ type Page =
   | "products"
   | "discovery"
   | "multimodal"
-  | "metrics";
+  | "metrics"
+  | "trace"
+  | "handover"
+  | "receipts";
 
 //: 页面名（出错提示里显示，便于一眼定位是哪张页面崩的）
 const PAGE_NAME: Record<Page, string> = {
@@ -44,6 +50,9 @@ const PAGE_NAME: Record<Page, string> = {
   discovery: "自动发现与候选池",
   multimodal: "参考视频拆解",
   metrics: "指标导入与结论",
+  trace: "全链路追溯",
+  handover: "未完成项移交单",
+  receipts: "店主行动回执",
 };
 
 export default function App() {
@@ -139,6 +148,25 @@ export default function App() {
         >
           📥 指标导入与结论
         </button>
+        {/* P9 三块：以前只有 HTTP 接口，店主用不了。这三页是它们的落地口。 */}
+        <button
+          className={`nav-item ${page === "trace" ? "active" : ""}`}
+          onClick={() => setPage("trace")}
+        >
+          🧭 全链路追溯
+        </button>
+        <button
+          className={`nav-item ${page === "handover" ? "active" : ""}`}
+          onClick={() => setPage("handover")}
+        >
+          📋 未完成项移交单
+        </button>
+        <button
+          className={`nav-item ${page === "receipts" ? "active" : ""}`}
+          onClick={() => setPage("receipts")}
+        >
+          🧾 店主行动回执
+        </button>
       </aside>
       <main className="main">
         {/* 页面级错误边界：某页渲染抛错时显示可读提示，而不是整页白屏。
@@ -171,8 +199,14 @@ export default function App() {
             <MultimodalBreakdown />
           ) : page === "metrics" ? (
             <MetricsImport />
-          ) : (
+          ) : page === "data" ? (
             <DataCenter />
+          ) : page === "trace" ? (
+            <TraceChain />
+          ) : page === "handover" ? (
+            <HandoverList />
+          ) : (
+            <ActionReceipts />
           )}
         </ErrorBoundary>
       </main>
