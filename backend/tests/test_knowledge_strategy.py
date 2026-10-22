@@ -1321,21 +1321,31 @@ def test_http_routes_are_registered_under_api_v1():
 
 # ================================================================ 12 边界：登记而非隐藏
 def test_module_does_not_silently_reimplement_the_old_p0_path(db_session):
-    """本批**新建路径**，不改旧 P0 路径（``services/knowledge.py`` 的
-    ``settle_knowledge`` / ``auto_expire`` / ``_expire_surpassed``）。
+    """本模块**没有**复制一份旧 P0 路径（``services/knowledge.py``）。
 
-    那套与 L-03 有两处语义冲突，已登记在报告「未销」里等业主决定 ——
-    本用例只钉一件事：**本模块没有把它们偷偷改掉或偷偷复制一份**。
+    历史：P8 批 2 新建路径时，旧路径的三处 L-03 违规被登记为「等业主决定」。
+    **业主已于 2026-10-22 决定按「只修违规点」处置**，旧路径已改：
+
+    - ``_expire_surpassed``（反超即淘汰）→ ``_flag_surpassed``（只标记待复核）
+    - ``auto_expire``（到期即淘汰）→ ``find_expired``（只返回清单）
+    - ``settle_knowledge`` 不再写 ``decision_params`` → 只产出 ``param_proposals``，
+      由 ``apply_param`` 人工确认后落库
+
+    本用例现在钉两件事：①旧路径**已是 L-03 合规形状**（两个会自动改状态的名字彻底消失，
+    留着名字就会有人以为那条路还在）；②本模块**仍然没有**复制这套逻辑。
     """
     from app.services import knowledge as old
 
-    # 旧路径的函数**仍在**（没被本批删改），且**不**由本模块调用
     assert hasattr(old, "settle_knowledge")
-    assert hasattr(old, "auto_expire")
-    assert hasattr(old, "_expire_surpassed")
+    assert hasattr(old, "_flag_surpassed")
+    assert hasattr(old, "find_expired")
+    assert hasattr(old, "apply_param")
+    # 这两个名字代表"自动改状态/自动改生效参数"，必须彻底不存在
+    assert not hasattr(old, "auto_expire")
+    assert not hasattr(old, "_expire_surpassed")
 
     # 本模块**没有**同名函数（不是"复制一份改个名"）
-    for name in ("settle_knowledge", "auto_expire", "_expire_surpassed"):
+    for name in ("settle_knowledge", "find_expired", "_flag_surpassed", "apply_param"):
         assert not hasattr(KS, name), f"本模块复制了旧路径的 {name}"
 
     # 两套的落点表**不重叠**：旧路径写 decision_params / knowledges，本模块写 strategy_versions。

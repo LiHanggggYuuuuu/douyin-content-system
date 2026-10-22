@@ -15,10 +15,14 @@
 | 「所有推荐**记录使用了哪一版策略**」 | ``effective_parameters()`` 回传 ``strategy_version_id`` + ``version`` |
 | 「支持**一键退回上一版**」 | ``rollback_strategy`` |
 
-⚠️ **与旧 ``services/knowledge.py`` 的关系**：那条 P0 路径（``settle_knowledge`` /
-``auto_expire`` / ``_expire_surpassed``）与本模块是**两套东西**，本批**未改动**它。
-它与 L-03 有两处语义冲突（候选即写 ``decision_params``；反超即自动"淘汰"），已登记在
-报告「未销」里等业主决定 —— **不是**本批悄悄改掉的东西。
+⚠️ **与旧 ``services/knowledge.py`` 的关系**：那条 P0 路径原本有**三处**与 L-03 冲突
+（候选即写 ``decision_params``；反超即自动"淘汰"；到期即自动"淘汰"）。业主 2026-10-22
+决定按「只修违规点」处置，**旧路径已改**：``_expire_surpassed`` → ``_flag_surpassed``
+（只标记待复核）、``auto_expire`` → ``find_expired``（只返回清单）、
+``settle_knowledge`` 不再写 ``decision_params``（改由 ``apply_param`` 人工确认）。
+
+⇒ 现在**两套都合规**，本模块仍然没有复制旧路径的落点（它写 ``strategy_versions``，
+旧路径写 ``knowledges`` / ``decision_params``）。
 """
 from __future__ import annotations
 
@@ -424,8 +428,9 @@ def find_due_reviews(db: Session, *, now: datetime | None = None) -> list[dict]:
     事实变假**」）。
 
     ⚠️ 本函数**只报不改**：它返回"该复核了"的清单，**不动 `status`**。
-    旧 P0 路径里的 ``auto_expire`` 会把到期知识直接改成"淘汰" —— 那正是 L-03 禁止的
-    "因时间衰减宣称事实变假"。本模块**刻意没有**对应的自动函数。
+    旧 P0 路径里的 ``auto_expire`` 曾经把到期知识直接改成"淘汰"（那正是 L-03 禁止的
+    "因时间衰减宣称事实变假"）。**2026-10-22 起它已换成 ``find_expired``，同样只报不改** ——
+    两边口径现在一致。本模块**刻意没有**会自动改状态的函数。
     """
     now = now or _now()
     rows = (db.query(models.KnowledgeVersion)

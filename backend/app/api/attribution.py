@@ -13,8 +13,10 @@ router = APIRouter(prefix="/api/attribution", tags=["attribution"])
 @router.post("/run")
 def run_attribution(db: Session = Depends(get_db)):
     """对已发布成片的指标做归因分析，沉淀知识 + 更新决策参数。"""
-    # 自动淘汰（半衰期过期）在写接口触发（GET 只读，不在此做）
-    expired = knowledge.auto_expire(db)
+    # 到期知识：**只报不改**（L-03「到期标记待复核，不因时间衰减就宣称事实变假」）。
+    # 改造前这里调 `auto_expire()`，直接把到期知识改成「淘汰」—— 等于因为过了 30 天
+    # 就宣布结论变假。现在只把清单带进响应，由店主决定复核还是淘汰。
+    due_reviews = knowledge.find_expired(db)
 
     outs = db.query(VideoOut).filter(VideoOut.status == "已发布").all()
     if not outs:
@@ -67,6 +69,7 @@ def run_attribution(db: Session = Depends(get_db)):
     created: list = []
     surpassed: list = []
     scores: dict = {}
+    proposals: list = []
     if min_n >= attribution.CONFIDENCE_GATE:
         best = max(groups, key=lambda g: g["like_play_ratio"]) if groups else None
         scores = attribution.template_metric_scores(groups)
@@ -80,12 +83,21 @@ def run_attribution(db: Session = Depends(get_db)):
         )
         created = settled["created"]
         surpassed = settled["surpassed_ids"]
+        # 建议值：**不自动生效**。店主在 /params/apply 显式确认后才写 decision_params。
+        proposals = settled["param_proposals"]
 
     return {"ok": True, "data": {
         "analysis_id": an.id, "confidence": an.confidence,
         "groups": groups, "conclusion": an.conclusion,
         "caveats": an.caveats, "knowledge_created": [k.id for k in created],
+        # 语义已变：这些知识是**被标记待复核**，不再是"已被淘汰"。旧键名保留以兼容前端，
+        # 新增 knowledge_flagged_for_review 让调用方不必猜。
         "knowledge_surpassed": surpassed,
+        "knowledge_flagged_for_review": surpassed,
+        # 建议值，**未生效**：店主在 POST /api/attribution/params/apply 确认后才落库。
+        "param_proposals": proposals,
+        # 到期知识清单，**只报不改**（L-03）。
+        "due_reviews": due_reviews,
         "template_scores": scores, "material_tags": material_tags,
         "time_stats": time_stats, "diagnostics": diagnostics,
         "template_names": template_names,  # nit2：四维看板展示模板名
@@ -128,6 +140,39 @@ def set_knowledge_status(knowledge_id: int, payload: KnowledgeStatus, db: Sessio
 @router.get("/params")
 def list_params(db: Session = Depends(get_db)):
     return {"ok": True, "data": {"items": knowledge.list_params(db)}}
+
+
+class ParamApply(BaseModel):
+    """人工确认一条生效参数。`operator` 必填且不能是系统占位名。"""
+    param_type: str = "模板分"
+    template_id: int
+    value: float
+    operator: str
+    analysis_id: int | None = None
+
+
+@router.post("/params/apply")
+def apply_param(payload: ParamApply, db: Session = Depends(get_db)):
+    """**人工确认**后写生效参数（L-03「候选不会写入生效参数」的落地口）。
+
+    为什么需要这个端点：归因计算（`POST /run`）现在只产出 `param_proposals`
+    建议值、不再自动改 `decision_params`。若没有这个入口，参数就永远不更新 ——
+    那是把"不能自动改"做成了"根本改不了"。合规的做法是：**计算只建议，人来确认**。
+
+    ⚠️ 这是显式动作，没有"自动确认"路径；`operator` 写系统占位名会被 422 拒绝。
+    """
+    try:
+        data = knowledge.apply_param(
+            db,
+            param_type=payload.param_type,
+            template_id=payload.template_id,
+            value=payload.value,
+            operator=payload.operator,
+            analysis_id=payload.analysis_id,
+        )
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    return {"ok": True, "data": data}
 
 
 # ---------------------------------------------------------------- 北极星辅助指标（PRD 2.2）

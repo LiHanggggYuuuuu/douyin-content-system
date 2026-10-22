@@ -28,14 +28,21 @@ def _decay(value: float, updated_at: datetime | None, half_life_days: int | None
     return value * (0.5 ** (days / half_life))
 
 
-def _expire_surpassed(db: Session, kind: str, dimension: str,
-                      new_bad: list[str]) -> list[int]:
-    """被反超淘汰（PRD E5）：旧「定型」知识的 good 标签若在新数据里沦为 bad，
-    说明其结论被新证据反超，自动降级为淘汰（未锁定才处理，人工锁定不碰）。
-    返回被淘汰的知识 id 列表。"""
+def _flag_surpassed(db: Session, kind: str, dimension: str,
+                    new_bad: list[str]) -> list[int]:
+    """旧「定型」知识的 good 标签在新数据里沦为 bad 时**只标记待复核，不改状态**
+    （L-03「不能仅凭一次反转自动淘汰已启用知识」）。
+
+    ⚠️ 与改造前（`_expire_surpassed`）的区别：以前这里把 `old.status` 直接改成
+    「淘汰」并改写 `finding`，等于**凭一次归因就宣称旧结论作废**。现在只往
+    `evidence` 里写一条 `review_needed` 标记，状态由人工在界面上定。
+
+    标记放 `evidence`（JSON）而不是新增列，是为了不动旧表结构。
+    返回被**标记**的知识 id（不是被淘汰的 id）。
+    """
     if not new_bad:
         return []
-    changed = []
+    flagged = []
     for old in db.query(Knowledge).filter(
         Knowledge.kind == kind,
         Knowledge.status == "定型",
@@ -48,11 +55,16 @@ def _expire_surpassed(db: Session, kind: str, dimension: str,
         if isinstance(old_good, str):
             old_good = [old_good]
         surpassed = [t for t in old_good if t in new_bad]
-        if surpassed:
-            old.status = "淘汰"
-            old.finding = (old.finding or "") + f"（被反超淘汰：「{surpassed}」表现反转）"
-            changed.append(old.id)
-    return changed
+        if not surpassed:
+            continue
+        # 只标记：不动 status、不动 finding（finding 是结论正文，改它就是宣称结论变了）
+        old.evidence = (old.evidence or {}) | {
+            "review_needed": True,
+            "review_reason": f"新数据里「{'、'.join(surpassed)}」表现反转（仅标记待复核，状态未改）",
+            "review_flagged_at": _now_utc().isoformat(timespec="seconds"),
+        }
+        flagged.append(old.id)
+    return flagged
 
 
 def settle_knowledge(db: Session, conclusion: str, caveats: list[str], confidence: str,
@@ -104,11 +116,11 @@ def settle_knowledge(db: Session, conclusion: str, caveats: list[str], confidenc
             )
             db.add(k)
             created.append(k)
-            # 被反超淘汰（P2-4）：旧「定型」素材偏好知识的 good 标签在新数据里沦为 bad
-            surpassed = _expire_surpassed(db, "素材偏好", "素材标签", bad_tags)
-            if surpassed:
-                k.evidence = (k.evidence or {}) | {"surpassed_knowledge_ids": surpassed}
-                surpassed_ids.extend(surpassed)
+            # 被反超：**只标记待复核，不淘汰**（L-03）。以前这里会直接改 status。
+            flagged = _flag_surpassed(db, "素材偏好", "素材标签", bad_tags)
+            if flagged:
+                k.evidence = (k.evidence or {}) | {"surpassed_knowledge_ids": flagged}
+                surpassed_ids.extend(flagged)
 
     # 全局策略知识（P2-2：时间维度归因 → 最佳发布时段，样本 ≥time_gate 才沉淀）
     if time_stats:
@@ -126,8 +138,14 @@ def settle_knowledge(db: Session, conclusion: str, caveats: list[str], confidenc
             db.add(k)
             created.append(k)
 
-    # 模板分决策参数（时间衰减 + 平滑更新 + 锁定不覆盖）
+    # 模板分**建议值** —— 这里不再写生效参数（L-03「候选不会写入生效参数」）。
+    #
+    # 改造前：这段直接 `dp.value = round(...)` 平滑更新，且**与上面是否创建了候选知识
+    # 毫无关系**（无条件执行、不看任何 status）⇒ 等于「候选要走人工确认」这道闸门
+    # 对 decision_params 根本不存在。现在只算出建议值随返回值带出，由店主在
+    # `POST /api/attribution/params/apply` 显式确认后才落库。
     now = _now_utc()
+    param_proposals: list[dict] = []
     for tid, score in template_scores.items():
         if tid is None or tid == 0:
             continue
@@ -137,24 +155,46 @@ def settle_knowledge(db: Session, conclusion: str, caveats: list[str], confidenc
                 dp = cand
                 break
         if dp is None:
-            dp = DecisionParam(param_type="模板分",
-                               scope={"template_id": tid}, value=score,
-                               sample_count=1, confidence="中")
-            db.add(dp)
-        else:
-            if dp.locked_by_user:
-                continue  # 人工锁定，AI 不覆盖
-            old_val = _decay(dp.value, dp.updated_at, dp.decay_half_life, now)
-            dp.value = round((old_val * 0.7) + (score * 0.3), 3)  # 平滑更新（旧值已衰减）
-            dp.sample_count += 1
+            param_proposals.append({
+                "param_type": "模板分",
+                "scope": {"template_id": tid},
+                "current_value": None,
+                "proposed_value": round(float(score), 3),
+                "sample_count": 0,
+                "locked": False,
+                "applied": False,
+                "note": "该模板尚无生效参数；这是建议初始值，需人工确认",
+            })
+            continue
+        decayed = _decay(dp.value, dp.updated_at, dp.decay_half_life, now)
+        param_proposals.append({
+            "param_type": "模板分",
+            "scope": {"template_id": tid},
+            "current_value": round(float(dp.value), 3),
+            "decayed_value": round(float(decayed), 3),
+            "proposed_value": round((decayed * 0.7) + (float(score) * 0.3), 3),
+            "sample_count": dp.sample_count,
+            "locked": bool(dp.locked_by_user),
+            "applied": False,
+            "note": "人工锁定，建议值仅供参考" if dp.locked_by_user else "需人工确认后才生效",
+        })
     db.commit()
-    return {"created": created, "surpassed_ids": surpassed_ids}
+    return {"created": created, "surpassed_ids": surpassed_ids,
+            "param_proposals": param_proposals}
 
 
-def auto_expire(db: Session) -> int:
-    """自动淘汰（PRD E5 衰减淘汰）：未锁定的候选/实验知识超过半衰期天数仍未人工确认，自动降级为淘汰。"""
-    now = _now_utc()
-    changed = 0
+def find_expired(db: Session, *, now: datetime | None = None) -> list[dict]:
+    """**到期清单：只报不改**（L-03「到期标记待复核，不因时间衰减就宣称事实变假」）。
+
+    ⚠️ 改造前叫 `auto_expire()`，它把超过半衰期的「候选/实验」知识直接改成
+    「淘汰」—— 那是"因为过了 30 天就说这个结论变假了"，L-03 明文禁止。
+    P8 批 2 的新路径 `knowledge_strategy.find_due_reviews()` 早就是"只报不改"，
+    旧的这条却还在归因接口里每次跑。现在两边口径一致。
+
+    返回到期清单，由人工决定是复核、锁定还是淘汰。
+    """
+    now = now or _now_utc()
+    out: list[dict] = []
     for k in db.query(Knowledge).filter(
         Knowledge.status.in_(["候选", "实验"]),
         Knowledge.locked_by_user.is_(False),
@@ -162,16 +202,70 @@ def auto_expire(db: Session) -> int:
         if k.created_at is None:
             continue
         days = (now - k.created_at).total_seconds() / 86400.0
-        if days > (k.half_life_days or 30):
-            k.status = "淘汰"
-            changed += 1
-    if changed:
-        db.commit()
-    return changed
+        half_life = k.half_life_days or 30
+        if days > half_life:
+            out.append({
+                "knowledge_id": k.id,
+                "kind": k.kind,
+                "status": k.status,
+                "days_since_created": int(days),
+                "half_life_days": half_life,
+                "days_overdue": int(days - half_life),
+                "note": "已过复核周期 —— **只是标记**，不改状态、不宣称结论变假",
+            })
+    return out
+
+
+# 兼容别名：旧名 `auto_expire` 已不具备"自动淘汰"语义，保留名字会误导后来的人
+# 以为这里还在改状态。故意不提供别名。
+
+
+def apply_param(db: Session, *, param_type: str, template_id: int, value: float,
+                operator: str, analysis_id: int | None = None) -> dict:
+    """人工确认后写生效参数（L-03「候选不会写入生效参数」的落地口）。
+
+    这是**显式**动作：只有店主在界面上点确认才会走到这里。归因计算本身
+    （`settle_knowledge`）已经不再写 `decision_params`。
+
+    ⚠️ 确认痕迹借用 `DecisionParam.last_evidence_ids`（JSON 列表）保存，
+    是为了不动旧表结构；若将来要独立审计，应加一列 `confirmed_by`。
+    这一点如实记在报告的未销项里，不假装它已经有完整审计。
+    """
+    if not (operator or "").strip():
+        raise ValueError("必须写明确认人")
+    if (operator or "").strip().lower() in ("system", "auto", "bot", "scheduler",
+                                            "api", "platform", "anonymous", "unknown"):
+        raise ValueError("确认人不能是系统占位名")
+    if param_type not in ("模板分", "素材分", "全局"):
+        raise ValueError("未知参数类型")
+    if value is None:
+        raise ValueError("必须给出确认值")
+
+    dp = None
+    for cand in db.query(DecisionParam).filter(DecisionParam.param_type == param_type).all():
+        if (cand.scope or {}).get("template_id") == template_id:
+            dp = cand
+            break
+    if dp is None:
+        dp = DecisionParam(param_type=param_type, scope={"template_id": template_id},
+                           value=round(float(value), 3), sample_count=0, confidence="中")
+        db.add(dp)
+    else:
+        dp.value = round(float(value), 3)
+    stamp = {"kind": "manual_confirm", "by": operator.strip(),
+             "at": _now_utc().isoformat(timespec="seconds"),
+             "value": round(float(value), 3), "analysis_id": analysis_id}
+    dp.last_evidence_ids = list(dp.last_evidence_ids or []) + [stamp]
+    db.commit()
+    db.refresh(dp)
+    return {"id": dp.id, "param_type": dp.param_type, "scope": dp.scope,
+            "value": dp.value, "confirmed_by": operator.strip(),
+            "confirmed_at": stamp["at"]}
 
 
 def list_knowledge(db: Session, kind: str = "") -> list[dict]:
-    # 注：auto_expire 不在读接口触发（GET 应只读），由归因 run（POST）调用
+    # 注：到期标记（find_expired）不在读接口触发（GET 应只读），由归因 run（POST）调用；
+    # 且它只返回清单、不改任何状态。
     q = db.query(Knowledge).order_by(Knowledge.created_at.desc())
     if kind:
         q = q.filter(Knowledge.kind == kind)
