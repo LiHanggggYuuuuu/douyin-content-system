@@ -10,6 +10,7 @@ import HandoverList from "./pages/HandoverList";
 import JobCenter from "./pages/JobCenter";
 import MetricsImport from "./pages/MetricsImport";
 import MultimodalBreakdown from "./pages/MultimodalBreakdown";
+import ParamConfirm from "./pages/ParamConfirm";
 import ProductFacts from "./pages/ProductFacts";
 import RenderReview from "./pages/RenderReview";
 import SelectionBridge from "./pages/SelectionBridge";
@@ -33,7 +34,8 @@ type Page =
   | "metrics"
   | "trace"
   | "handover"
-  | "receipts";
+  | "receipts"
+  | "params";
 
 //: 页面名（出错提示里显示，便于一眼定位是哪张页面崩的）
 const PAGE_NAME: Record<Page, string> = {
@@ -53,6 +55,7 @@ const PAGE_NAME: Record<Page, string> = {
   trace: "全链路追溯",
   handover: "未完成项移交单",
   receipts: "店主行动回执",
+  params: "生效参数人工确认",
 };
 
 export default function App() {
@@ -167,6 +170,14 @@ export default function App() {
         >
           🧾 店主行动回执
         </button>
+        {/* L-03 落地口：归因只算建议值，生效参数必须人来确认。
+            没有这一页，「必须人工确认」这条决策在界面上就没有落点（店主点不了）。 */}
+        <button
+          className={`nav-item ${page === "params" ? "active" : ""}`}
+          onClick={() => setPage("params")}
+        >
+          ⚖️ 参数人工确认
+        </button>
       </aside>
       <main className="main">
         {/* 页面级错误边界：某页渲染抛错时显示可读提示，而不是整页白屏。
@@ -205,8 +216,10 @@ export default function App() {
             <TraceChain />
           ) : page === "handover" ? (
             <HandoverList />
-          ) : (
+          ) : page === "receipts" ? (
             <ActionReceipts />
+          ) : (
+            <ParamConfirm />
           )}
         </ErrorBoundary>
       </main>

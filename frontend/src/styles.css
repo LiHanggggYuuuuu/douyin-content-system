@@ -81,6 +81,21 @@ input, select { font: inherit; }
    （`S13_AUTO_SO` / `URCE`），所以改成不换行、让它自己把列撑开。 */
 .p9-table td code { white-space: nowrap; }
 
+/* ---------------- P9 表单控件 ----------------
+   全站只有 `.toolbar` 里的 input/select 有深色底；`.card` 里的控件一直吃浏览器默认
+   （白底黑字，"能看见"但在深色面板里很刺眼）。这条只给显式标了 `.p9-field` 的控件上色，
+   **不动旧页面** —— 给 `.card input/select` 加规则会一并改掉旧页面的观感。 */
+.p9-field {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 8px;
+  padding: 6px 9px;
+  width: 100%;
+}
+.p9-field::placeholder { color: var(--text-dim); }
+.p9-field:focus { outline: none; border-color: var(--accent); }
+
 /* ---------------- 通用 ---------------- */
 .card {
   background: var(--panel);

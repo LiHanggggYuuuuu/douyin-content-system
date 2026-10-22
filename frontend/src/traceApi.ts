@@ -40,9 +40,17 @@ export const ERROR_HINT: Record<string, string> = {
   RECEIPT_NOT_FOUND: "这条回执不存在。",
   CROSS_PRODUCT_REF: "回执与任务书不属于同一个商品，不能挂。",
   NOT_A_LATER_ROUND: "只能挂到更晚的一轮任务书；同一轮或更早一轮都不算「下一轮」。",
+  // 人工确认生效参数（L-03 落地口）。界面上的「该怎么办」全靠这几条。
+  OPERATOR_REQUIRED: "必须写明确认人。空白确认 = 没人负责。",
+  OPERATOR_NOT_HUMAN: "不能写 system/auto 这类系统占位名 —— 这条要求是店主本人确认。",
+  UNKNOWN_PARAM_TYPE: "参数类型只有「模板分」「素材分」「全局」。",
+  VALUE_REQUIRED: "必须给出确认值。",
+  PARAM_APPLY_REJECTED: "这次确认被服务端拒了，原因见上面的说明。",
 };
 
-async function http<T>(path: string, init?: RequestInit): Promise<T> {
+/** 统一请求封装。**导出**是给 `paramApi.ts` 复用：错误码解析（`detail.code`）只有这一份，
+ *  复制一份出去迟早会走偏（一处解析 `detail.code`、另一处解析 `detail.error`）。 */
+export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(`${BASE}${path}`, init);
   if (!resp.ok) {
     let code = `HTTP_${resp.status}`;
