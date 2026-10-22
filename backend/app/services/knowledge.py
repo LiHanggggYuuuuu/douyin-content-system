@@ -15,6 +15,19 @@ def _now_utc() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+class ParamError(ValueError):
+    """人工确认被拒。带 ``code``，界面才能显示「该怎么办」而不只是一句中文。
+
+    继承 ``ValueError``：既有调用方与用例用 ``except ValueError`` / ``pytest.raises``
+    仍然接得住，不会因为加了这个子类就漏捕获。
+    """
+
+    def __init__(self, code: str, message: str, hint: str | None = None):
+        super().__init__(message)
+        self.code = code
+        self.hint = hint
+
+
 def _decay(value: float, updated_at: datetime | None, half_life_days: int | None,
            now: datetime | None = None) -> float:
     """时间衰减：value *= 0.5 ** (经过天数 / 半衰期)。PRD E4「30 天半衰期」。"""
@@ -232,14 +245,17 @@ def apply_param(db: Session, *, param_type: str, template_id: int, value: float,
     这一点如实记在报告的未销项里，不假装它已经有完整审计。
     """
     if not (operator or "").strip():
-        raise ValueError("必须写明确认人")
+        raise ParamError("OPERATOR_REQUIRED", "必须写明确认人",
+                         "写店主本人的名字。空白确认 = 没人负责。")
     if (operator or "").strip().lower() in ("system", "auto", "bot", "scheduler",
                                             "api", "platform", "anonymous", "unknown"):
-        raise ValueError("确认人不能是系统占位名")
+        raise ParamError("OPERATOR_NOT_HUMAN", "确认人不能是系统占位名",
+                         "「人工确认」的人必须能追到一个真人；system/auto 这类名字一律拒。")
     if param_type not in ("模板分", "素材分", "全局"):
-        raise ValueError("未知参数类型")
+        raise ParamError("UNKNOWN_PARAM_TYPE", "未知参数类型",
+                         "只能是「模板分」「素材分」「全局」。")
     if value is None:
-        raise ValueError("必须给出确认值")
+        raise ParamError("VALUE_REQUIRED", "必须给出确认值", None)
 
     dp = None
     for cand in db.query(DecisionParam).filter(DecisionParam.param_type == param_type).all():
@@ -291,10 +307,18 @@ def set_knowledge_status(db: Session, knowledge_id: int, status: str, locked: bo
 
 
 def list_params(db: Session) -> list[dict]:
+    """生效参数清单。`last_evidence_ids` 一并带出，界面才能显示"谁在什么时候确认过"。
+
+    ⚠️ 这些痕迹里可能**只有自动生成的 evidence**（老库的参数都是自动写的），
+    界面必须能区分「有 manual_confirm 痕迹」与「一条人工确认都没有」——
+    否则会把历史自动值显示成"已人工确认"。
+    """
     q = db.query(DecisionParam).order_by(DecisionParam.updated_at.desc())
     return [{
         "id": p.id, "param_type": p.param_type, "scope": p.scope, "value": p.value,
         "sample_count": p.sample_count, "confidence": p.confidence,
         "locked_by_user": p.locked_by_user,
         "updated_at": str(p.updated_at)[:19] if p.updated_at else None,
+        # 确认痕迹（只读）：界面据此判断「这条参数有没有人工确认记录」
+        "last_evidence_ids": list(p.last_evidence_ids or []),
     } for p in q.all()]

@@ -271,6 +271,47 @@ def test_apply_endpoint_rejects_system_operator_with_422(db_session):
     assert r.status_code == 422, r.text
 
 
+def test_apply_rejection_carries_a_code_the_ui_can_show(db_session):
+    """被拒时必须是 `{code,message,hint}`，不能只丢一句中文。
+
+    界面上的「该怎么办」靠 `code` 查表；只有中文串的话，UI 只能原样贴出来，
+    出错原因和下一步就都靠人猜（P9 其余接口早已是这个形状）。
+    """
+    with TestClient(app) as c:
+        r = c.post("/api/attribution/params/apply", json={
+            "param_type": "模板分", "template_id": 1, "value": 0.5, "operator": "AUTO",
+        })
+        detail = r.json()["detail"]
+    assert r.status_code == 422
+    assert detail["code"] == "OPERATOR_NOT_HUMAN", detail
+    assert detail["message"] and detail["hint"], detail
+
+
+def test_list_params_shows_whether_a_human_ever_confirmed(db_session):
+    """列表必须带出确认痕迹 —— 否则界面无法区分"人工确认过"与"历史自动值"。
+
+    ⚠️ 这条不是锦上添花：老库里的生效参数**都是自动写进去的**，
+    界面上如果不看痕迹就显示"已确认"，等于替历史编了一次人工签字。
+    """
+    tid = 930_000 + abs(hash(_uniq("tpl"))) % 60_000
+    out = K.apply_param(db_session, param_type="模板分", template_id=tid,
+                        value=0.55, operator="王五")
+
+    rows = [p for p in K.list_params(db_session) if p["id"] == out["id"]]
+    assert rows, "刚确认的参数必须出现在列表里"
+    traces = [x for x in rows[0]["last_evidence_ids"] if x.get("kind") == "manual_confirm"]
+    assert traces and traces[-1]["by"] == "王五", rows[0]["last_evidence_ids"]
+    assert traces[-1]["at"], "痕迹必须带时间"
+
+    # 反向对照：没有确认过的参数（直接建行）痕迹里不能凭空出现 manual_confirm
+    raw = DecisionParam(param_type="模板分", scope={"template_id": tid + 1}, value=0.2)
+    db_session.add(raw)
+    db_session.commit()
+    db_session.refresh(raw)
+    row2 = [p for p in K.list_params(db_session) if p["id"] == raw.id][0]
+    assert [x for x in row2["last_evidence_ids"] if x.get("kind") == "manual_confirm"] == []
+
+
 def test_apply_endpoint_is_explicit_and_mounted(db_session):
     """端点必须存在、且**只有 POST**（确认是显式动作，不能靠 GET 顺手改）。"""
     paths = app.openapi()["paths"]

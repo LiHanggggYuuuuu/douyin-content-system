@@ -160,6 +160,8 @@ def apply_param(payload: ParamApply, db: Session = Depends(get_db)):
     那是把"不能自动改"做成了"根本改不了"。合规的做法是：**计算只建议，人来确认**。
 
     ⚠️ 这是显式动作，没有"自动确认"路径；`operator` 写系统占位名会被 422 拒绝。
+    被拒时返回 `{code,message,hint}`（与 P9 其它接口同形），界面才能显示该怎么办，
+    而不是只丢一句中文。
     """
     try:
         data = knowledge.apply_param(
@@ -170,8 +172,12 @@ def apply_param(payload: ParamApply, db: Session = Depends(get_db)):
             operator=payload.operator,
             analysis_id=payload.analysis_id,
         )
+    except knowledge.ParamError as e:
+        raise HTTPException(422, detail={"code": e.code, "message": str(e), "hint": e.hint})
     except ValueError as e:
-        raise HTTPException(422, str(e))
+        # 兜底：不让一个未分类的 ValueError 退化成"HTTP_422 + 空原因"
+        raise HTTPException(422, detail={"code": "PARAM_APPLY_REJECTED",
+                                         "message": str(e), "hint": None})
     return {"ok": True, "data": data}
 
 
