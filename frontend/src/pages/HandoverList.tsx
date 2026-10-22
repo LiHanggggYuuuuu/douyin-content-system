@@ -40,7 +40,7 @@ function ItemTable({ rows, withChainFlag }: { rows: HandoverItem[]; withChainFla
     return <div className="empty">这一栏是空的。</div>;
   }
   return (
-    <table>
+    <table className="p9-table">
       <thead>
         <tr>
           <th>代码</th>

@@ -31,7 +31,7 @@ function IssueList({ rows, tone }: { rows: TraceIssue[]; tone: "broken" | "waiti
     );
   }
   return (
-    <table>
+    <table className="p9-table">
       <thead>
         <tr>
           <th>代码</th>
@@ -55,7 +55,7 @@ function IssueList({ rows, tone }: { rows: TraceIssue[]; tone: "broken" | "waiti
 function NodeTable({ nodes }: { nodes: TraceNode[] }) {
   if (nodes.length === 0) return <div className="empty">这条链没有任何节点。</div>;
   return (
-    <table>
+    <table className="p9-table">
       <thead>
         <tr>
           <th>阶段</th>
@@ -93,7 +93,7 @@ function LinkTable({ links }: { links: TraceLink[] }) {
         共 {links.length} 条边，其中 <b>{shared}</b> 条是「集合相交」（<code>shared_list</code>）——
         这类边的精度<b>低于外键</b>，别当成精确指向。
       </div>
-      <table>
+      <table className="p9-table">
         <thead>
           <tr>
             <th>从</th>
@@ -324,7 +324,7 @@ export default function TraceChain() {
           {data.notes.length > 0 && (
             <div className="card">
               <div className="section-title">需要注意但不构成断链（{data.notes.length}）</div>
-              <table>
+              <table className="p9-table">
                 <thead>
                   <tr>
                     <th>代码</th>

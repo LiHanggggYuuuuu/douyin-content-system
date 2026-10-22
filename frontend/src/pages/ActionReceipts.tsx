@@ -273,7 +273,7 @@ export default function ActionReceipts() {
               还没有任何行动回执。这不是「不需要行动」，而是「<b>店主还没做过决定</b>」。
             </div>
           ) : (
-            <table>
+            <table className="p9-table">
               <thead>
                 <tr>
                   <th>行动</th>

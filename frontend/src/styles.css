@@ -51,6 +51,36 @@ input, select { font: inherit; }
 
 .main { flex: 1; overflow-y: auto; padding: 20px 24px; }
 
+/* ---------------- P9 三页的表格 ----------------
+   全站原本**没有**任何 table 样式（其它页一直靠浏览器默认渲染，能看但挤）。
+   这里只给带 .p9-table 的表加样式，**不动旧页面的观感** —— 给全站 table 加规则
+   会一并改掉 DataCenter / MetricsImport / RenderReview 等 7 个旧页面的排版，
+   那是"顺手改了旧功能"，不由本批决定。 */
+.p9-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 8px;
+  font-size: 13px;
+}
+.p9-table th,
+.p9-table td {
+  text-align: left;
+  vertical-align: top;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+}
+.p9-table th {
+  color: var(--text-dim);
+  font-weight: 600;
+  background: var(--panel-2);
+  /* 表头不许换行：否则「谁做」「多费劲」会被挤成一字一行 */
+  white-space: nowrap;
+}
+.p9-table tr:last-child td { border-bottom: none; }
+/* 代码列常是 `WAITING_NEXT_ROUND_REF` 这种长串：`break-all` 会在词中间断开
+   （`S13_AUTO_SO` / `URCE`），所以改成不换行、让它自己把列撑开。 */
+.p9-table td code { white-space: nowrap; }
+
 /* ---------------- 通用 ---------------- */
 .card {
   background: var(--panel);
