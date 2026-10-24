@@ -104,6 +104,12 @@ NON_LEGACY_TABLES = (
     #    P9.3 全量回归实测正是它先响的（9 条 migration/startup 用例一起红）。
     "content_brief_receipt_refs",
     "content_action_receipts",
+    # P9 收尾之三 待确认参数建议（**纯新增表**，不建外键、不落新列在既有表上；
+    # 同一支迁移还给 decision_params 加了 confirmed_by/confirmed_at、
+    # 给 content_action_receipts 加了 supersedes_id —— 那三列属新列，
+    # 遗留库不该有，与"纯新增表"是两件事，此处只登记表）。
+    # ⚠️ 同上：漏登记时本模块的自校验会**大声失败**，而不是静默造出错误形状的库。
+    "param_proposals",
 )
 
 # 兼容旧名（P1 时期的调用点）

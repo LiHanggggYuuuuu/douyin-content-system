@@ -466,6 +466,132 @@ class DecisionParam(Base):
     decay_half_life: Mapped[int] = mapped_column(Integer, default=30)
     last_evidence_ids: Mapped[list] = mapped_column(JSON, default=list)
     locked_by_user: Mapped[bool] = mapped_column(Boolean, default=False)
+    #: **最近一次人工确认是谁**（L-03 落地口 = ``knowledge.apply_param``）。
+    #:
+    #: 为什么在 ``last_evidence_ids`` 之外再加两列：那个 JSON 列表是**完整历史**
+    #: （每次确认追加一条），审计要解 JSON 才能回答"最近一次是谁" —— P9 收尾
+    #: 把这条如实记成未销。这两列只存**最近一次**，给查询与界面直读用。
+    #: 两者不冲突：JSON 保历史，列保当前。
+    #:
+    #: ⚠️ **可空且不设默认值**：库里存量参数全是旧路径（归因自动写）的产物，
+    #:    它们**从来没有人确认过**。给一个默认值等于替历史补签字。
+    confirmed_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+# ---------------------------------------------------------------- 待确认参数建议（P9 收尾之三）
+#: 建议值的状态封闭集合。
+#:
+#: ⚠️ **故意没有 ``expired``**：过期是**派生的**（``expires_at < now``），不是状态。
+#:    写成状态就需要一个定时任务去扫，漏扫一次就永远停在 pending —— 那正是
+#:    「时间到了却没人处理」变成「时间到了但系统说还没到」的经典错误。
+PROPOSAL_STATUSES: tuple[str, ...] = ("pending", "confirmed", "superseded")
+
+#: 建议值有效期（天）。到期只能重算，不能确认。
+#: 依据：归因窗口本身就是"最近一批成片"，两周前的建议值对应的业务状态已经不是现在。
+PROPOSAL_TTL_DAYS: int = 7
+
+#: 参数合法值域。**只拦明显非法**（负数、分数超过 1），不做业务合理性判断 ——
+#: 业务区间会变，写死会把将来合法的值误拦。
+PARAM_VALUE_RANGES: dict[str, tuple[float, float]] = {
+    "模板分": (0.0, 1.0),
+    "素材分": (0.0, 1.0),
+    "全局": (0.0, 1.0),
+}
+
+
+class ParamProposal(Base):
+    """归因算出的**待确认建议值**（落库，跨会话可找回）。
+
+    为什么要有这张表（P9 收尾之二 §4.4.6 未销第 1 条）：``settle_knowledge`` 算出
+    的建议值原来只活在 ``POST /api/attribution/run`` 的**响应**里，刷新即失 ——
+    店主只能在"刚算完那一屏"确认，关掉页面、换台机器就找不回来。
+
+    这张表回答「**系统建议过什么、建议的依据是什么、后来采没采纳**」，回答不了
+    「现在生效值是多少」—— 那是 ``decision_params`` 的事。两者的关系是单向的：
+    **确认一条建议**会写 ``decision_params``，但写 ``decision_params`` 不一定来自建议。
+
+    ⚠️ 三条不可让：
+    1. **``pending`` 不是生效值。** 这张表里任何一行都不代表参数已经变了。要变必须
+       走 ``POST /api/attribution/params/apply``（人工确认）。
+    2. **不删旧建议。** 同键新建议进来时，旧 ``pending`` 标 ``superseded`` 并指回
+       新行 —— 保留"当时建议过多少、为什么没采纳"的审计轨迹。物理删除会让
+       "这条建议去哪了"变成无法回答的问题。
+    3. **过期不可确认。** ``expires_at`` 过了就只能重算。允许确认过期建议，等于
+       允许用两周前的业务数据替今天签字。
+    """
+
+    __tablename__ = "param_proposals"
+    __table_args__ = (
+        CheckConstraint("status IN ('" + "','".join(PROPOSAL_STATUSES) + "')",
+                        name="ck_param_proposals_status"),
+        CheckConstraint("proposed_value >= 0 AND proposed_value <= 1",
+                        name="ck_param_proposals_value_range"),
+        CheckConstraint("ttl_days >= 1", name="ck_param_proposals_ttl"),
+        CheckConstraint("length(trim(param_type)) > 0",
+                        name="ck_param_proposals_type_present"),
+        # 同一 (参数类型, 模板) 下**最多一条 pending**：靠部分唯一索引保证。
+        # 少了它，"同键只保留最新一条待确认"就只是服务层的一句承诺。
+        Index("uq_param_proposals_one_pending", "param_type", "template_id",
+              unique=True, sqlite_where=text("status = 'pending'"),
+              postgresql_where=text("status = 'pending'")),
+        Index("ix_param_proposals_created", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    #: ``模板分`` / ``素材分`` / ``全局``。
+    param_type: Mapped[str] = mapped_column(String(16))
+    #: 模板 id（``param_type=模板分`` 时必填；其它类型存 0）。用整数列而不是塞进
+    #: JSON，是为了让上面那条部分唯一索引成立 —— 索引不能建在 JSON 的键上。
+    template_id: Mapped[int] = mapped_column(Integer, default=0)
+    #: **建议当时**的生效值（``None`` = 那时还没有这一行参数）。
+    #: 存快照而不是每读一次去 join，是因为"建议的合理性"取决于当时的现状。
+    current_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    proposed_value: Mapped[float] = mapped_column(Float)
+    sample_count: Mapped[int] = mapped_column(Integer, default=0)
+    #: 建议时该参数是否被店主锁定（锁定参数的建议仅供参考，不挡人）。
+    locked: Mapped[bool] = mapped_column(Boolean, default=False)
+    #: 依据的归因运行（``analyses.id``）。**不建外键**：分析记录是可清理的过程
+    #: 数据，建议是决策审计 —— 审计不该因为过程数据被清而级联消失。
+    source_analysis_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="pending")
+    #: 有效期天数（落库而不是读常量：将来改常量不该让历史建议的有效期跟着变）。
+    ttl_days: Mapped[int] = mapped_column(Integer, default=PROPOSAL_TTL_DAYS)
+    #: 到期时刻。**过期只由它派生**，不写 status（见上面「不可让」第 3 条）。
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: 被哪条新建议取代（同键新建议进来时回填）。软关系、不建外键 —— 同上，
+    #: 审计链不该因删除而断。
+    superseded_by_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    #: 采纳后回填：谁确认的、何时、写成了哪一行 ``decision_params``。
+    #: ``confirmed_param_id`` 同样不建外键（决策参数可能被人工删除重建）。
+    confirmed_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    confirmed_param_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now())
+
+    def to_dict(self, *, now: datetime | None = None) -> dict:
+        """``is_expired`` 是**派生**的，不入库（见类文档「不可让」第 3 条）。"""
+        now = now or datetime.now(timezone.utc).replace(tzinfo=None)
+        expired = bool(self.expires_at and self.expires_at < now)
+        return {
+            "id": self.id, "param_type": self.param_type,
+            "template_id": self.template_id,
+            "current_value": self.current_value,
+            "proposed_value": self.proposed_value,
+            "sample_count": self.sample_count, "locked": bool(self.locked),
+            "source_analysis_id": self.source_analysis_id,
+            "status": self.status,
+            # 只有 pending 才谈得上过期；已确认/已取代的过期与否没有意义。
+            "is_expired": expired and self.status == "pending",
+            "expires_at": self.expires_at.isoformat(timespec="seconds") if self.expires_at else None,
+            "note": self.note,
+            "superseded_by_id": self.superseded_by_id,
+            "confirmed_by": self.confirmed_by,
+            "confirmed_at": self.confirmed_at.isoformat(timespec="seconds") if self.confirmed_at else None,
+            "confirmed_param_id": self.confirmed_param_id,
+            "created_at": self.created_at.isoformat(timespec="seconds") if self.created_at else None,
+        }
 
 
 # ---------------------------------------------------------------- 任务队列（P3-4）
@@ -2519,8 +2645,13 @@ class ContentActionReceipt(Base):
     后两个是"把派生状态存成事实"的典型错误 —— 引用表已经能算出它。
 
     ⚠️ **本表只追加**：一条回执登记后不原地改。要改主意就再登记一条新的，
-    两条都留着，谁先谁后看 ``decided_at``。本批**不做**撤销/覆盖关系
-    （``supersedes_id``），因为 T36 没要求，加了就是一个没有用例钉的空列。
+    两条都留着，谁先谁后看 ``decided_at``。**改主意时新回执用 ``supersedes_id``
+    指回被改的那条**（P9 收尾之三补上）—— 没有它，多轮之后"两条并存、谁生效"
+    只能靠 ``decided_at`` 猜，越往后越难读。
+
+    ⚠️ ``supersedes_id`` **不进** ``receipt_hash``：幂等键是"**这份决定**"，
+    不是"这个决定与历史的关系"。同一份决定换个取代目标仍是同一份决定 ——
+    让它进哈希，「重复提交返回原回执」会在这条路径上失效。
     """
 
     __tablename__ = "content_action_receipts"
@@ -2543,6 +2674,9 @@ class ContentActionReceipt(Base):
         #    生产库上根本建不出来（P8.2 已踩，见 ``parallel_field_count``）。
         CheckConstraint("basis_count >= 1",
                         name="ck_content_action_receipts_basis_present"),
+        # 「取代谁」不能指向自己 —— 自指会让"最新一条"这个判断永远算错。
+        CheckConstraint("supersedes_id IS NULL OR supersedes_id <> id",
+                        name="ck_content_action_receipts_no_self_supersede"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -2568,6 +2702,12 @@ class ContentActionReceipt(Base):
     #: 只用于「必须是下一轮」的判定，不建外键 —— 与 ``content_briefs`` 上
     #: 那几个 id 类字段同理：任务书是输入快照，不该因为它的删除而级联。
     from_brief_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    #: **改主意**时指向被取代的那条回执。``NULL`` = 这是该商品在该议题上的首条。
+    #: ``ondelete="SET NULL"``：被取代的行若被清理，取代关系断掉但本行仍成立
+    #: （回执是审计，不该因为一条旧记录被删就跟着消失）。
+    supersedes_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("content_action_receipts.id", ondelete="SET NULL"),
+        nullable=True)
     receipt_hash: Mapped[str] = mapped_column(String(64))
     created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
@@ -2580,6 +2720,7 @@ class ContentActionReceipt(Base):
             "reason": self.reason, "basis": list(self.basis or []),
             "basis_count": self.basis_count,
             "from_brief_id": self.from_brief_id,
+            "supersedes_id": self.supersedes_id,
             "receipt_hash": self.receipt_hash,
             "created_by": self.created_by, "created_at": _iso(self.created_at),
             "done_when": ACTION_DONE_WHEN.get(self.action),

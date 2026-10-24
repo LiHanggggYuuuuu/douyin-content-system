@@ -2,12 +2,18 @@
 
 防自催眠机制（PRD）：知识默认 status=候选（人工确认前不参与决策）；时间衰减
 （half_life_days=30）；决策参数可被人工锁定（locked_by_user 后 AI 不覆盖）。
+
+L-03 三条已经落地（P9 收尾 §4.1）：反超只标记不改状态；候选只产出
+``param_proposals`` 不写生效参数；到期只报不改。人工确认的唯一入口是
+``apply_param``（P9 收尾之三起，建议值也落库，见 ``param_proposals`` 表）。
 """
-from datetime import datetime, timezone
+import uuid
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy.orm import Session
 
-from ..models import DecisionParam, Knowledge
+from ..models import (PARAM_VALUE_RANGES, PROPOSAL_TTL_DAYS, DecisionParam,
+                      Knowledge, ParamProposal)
 
 
 def _now_utc() -> datetime:
@@ -191,6 +197,13 @@ def settle_knowledge(db: Session, conclusion: str, caveats: list[str], confidenc
             "applied": False,
             "note": "人工锁定，建议值仅供参考" if dp.locked_by_user else "需人工确认后才生效",
         })
+    # 建议值**落库**（P9 收尾之三）：不落库时它们只活在 POST /run 的响应里，
+    # 刷新即失 ⇒ 店主只能在"刚算完那一屏"确认。落库后可以回来找。
+    # ⚠️ 落库**不等于生效**：status 仍是 pending，decision_params 一行没动。
+    saved = _persist_proposals(db, param_proposals, analysis_id, now=now)
+    for p, row in zip(param_proposals, saved):
+        p["proposal_id"] = row.id          # 界面上"确认这条"要用
+        p["expires_at"] = row.expires_at.isoformat(timespec="seconds")
     db.commit()
     return {"created": created, "surpassed_ids": surpassed_ids,
             "param_proposals": param_proposals}
@@ -233,17 +246,95 @@ def find_expired(db: Session, *, now: datetime | None = None) -> list[dict]:
 # 以为这里还在改状态。故意不提供别名。
 
 
+def _persist_proposals(db: Session, proposals: list[dict], analysis_id: int | None,
+                       *, now: datetime | None = None,
+                       ttl_days: int = PROPOSAL_TTL_DAYS) -> list[ParamProposal]:
+    """把本轮建议值落成 ``pending`` 行；同键旧 ``pending`` 标 ``superseded``。
+
+    ⚠️ **写入顺序不是随意的。** ``uq_param_proposals_one_pending`` 是部分唯一索引，
+    数据库**立即检查**。所以必须：
+        ① 先把旧行移出 ``pending`` 并 flush；② 再插入新行。
+    反过来写（先插新的再改旧的）在 SQLite 和 PostgreSQL 上都会当场撞索引 ——
+    这不是理论风险，是唯一索引应有的行为。
+
+    ``superseded_by_id`` 要指向新行，而新行的 id 得先有 —— 所以 id 在这里
+    先生成（``uuid4``），再用来回填旧行，最后才 insert。
+
+    ⚠️ 旧建议**不删**：物理删除会让「这条建议去哪了」变成无法回答的问题。
+    """
+    now = now or _now_utc()
+    saved: list[ParamProposal] = []
+    for p in proposals:
+        scope = p.get("scope") or {}
+        tid = int(scope.get("template_id") or 0)
+        ptype = p["param_type"]
+        new_id = str(uuid.uuid4())
+
+        olds = db.query(ParamProposal).filter(
+            ParamProposal.param_type == ptype,
+            ParamProposal.template_id == tid,
+            ParamProposal.status == "pending",
+        ).all()
+        for old in olds:
+            old.status = "superseded"
+            old.superseded_by_id = new_id
+        if olds:
+            db.flush()          # 必须先让旧行离开 pending（见上面 ①②）
+
+        row = ParamProposal(
+            id=new_id, param_type=ptype, template_id=tid,
+            current_value=(None if p.get("current_value") is None
+                           else round(float(p["current_value"]), 3)),
+            proposed_value=round(float(p["proposed_value"]), 3),
+            sample_count=int(p.get("sample_count") or 0),
+            locked=bool(p.get("locked")),
+            source_analysis_id=analysis_id,
+            status="pending", ttl_days=ttl_days,
+            expires_at=now + timedelta(days=ttl_days),
+            note=p.get("note"),
+        )
+        db.add(row)
+        saved.append(row)
+    if saved:
+        db.flush()
+    return saved
+
+
+def list_proposals(db: Session, *, status: str = "pending",
+                   limit: int = 50) -> list[dict]:
+    """列出建议值。``status=""`` 表示不过滤（审计要看全部）。
+
+    ⚠️ **过期的不隐藏**：它们照样返回，只是 ``is_expired=True``。隐藏过期建议会
+    让人以为"没有建议"，而事实是"有建议但太旧了"—— 这两种情况该做的动作完全不同。
+    """
+    q = db.query(ParamProposal)
+    if status:
+        q = q.filter(ParamProposal.status == status)
+    rows = q.order_by(ParamProposal.created_at.desc(),
+                      ParamProposal.param_type).limit(limit).all()
+    now = _now_utc()
+    return [r.to_dict(now=now) for r in rows]
+
+
 def apply_param(db: Session, *, param_type: str, template_id: int, value: float,
-                operator: str, analysis_id: int | None = None) -> dict:
+                operator: str, analysis_id: int | None = None,
+                proposal_id: str | None = None, now: datetime | None = None) -> dict:
     """人工确认后写生效参数（L-03「候选不会写入生效参数」的落地口）。
 
     这是**显式**动作：只有店主在界面上点确认才会走到这里。归因计算本身
-    （`settle_knowledge`）已经不再写 `decision_params`。
+    （`settle_knowledge`）不再写 `decision_params`。
 
-    ⚠️ 确认痕迹借用 `DecisionParam.last_evidence_ids`（JSON 列表）保存，
-    是为了不动旧表结构；若将来要独立审计，应加一列 `confirmed_by`。
-    这一点如实记在报告的未销项里，不假装它已经有完整审计。
+    ``proposal_id``：确认的是**哪一条建议**。传了就校验三件事 —— 存在、仍待确认、
+    没过期。不传也允许（店主可以不看建议直接给一个值），但那样就没有"采纳了哪条
+    建议"的轨迹。
+
+    ⚠️ **过期建议一律拒绝**（`PROPOSAL_EXPIRED`）：允许确认两周前的建议值，等于
+    允许用两周前的业务数据替今天的决定签字。过期只能重算。
+
+    ⚠️ 确认痕迹**两处都写**：``last_evidence_ids`` 追加完整历史（保留），
+    ``confirmed_by`` / ``confirmed_at`` 存最近一次（P9 收尾之三新增，供直读）。
     """
+    now = now or _now_utc()
     if not (operator or "").strip():
         raise ParamError("OPERATOR_REQUIRED", "必须写明确认人",
                          "写店主本人的名字。空白确认 = 没人负责。")
@@ -251,11 +342,39 @@ def apply_param(db: Session, *, param_type: str, template_id: int, value: float,
                                             "api", "platform", "anonymous", "unknown"):
         raise ParamError("OPERATOR_NOT_HUMAN", "确认人不能是系统占位名",
                          "「人工确认」的人必须能追到一个真人；system/auto 这类名字一律拒。")
-    if param_type not in ("模板分", "素材分", "全局"):
+    if param_type not in PARAM_VALUE_RANGES:
         raise ParamError("UNKNOWN_PARAM_TYPE", "未知参数类型",
                          "只能是「模板分」「素材分」「全局」。")
     if value is None:
         raise ParamError("VALUE_REQUIRED", "必须给出确认值", None)
+
+    # 值域：**只拦明显非法**（负数、分数超过 1）。业务合理性不在这里判 ——
+    # 业务区间会变，写死会把将来合法的值误拦。
+    lo, hi = PARAM_VALUE_RANGES[param_type]
+    if not (lo <= float(value) <= hi):
+        raise ParamError(
+            "VALUE_OUT_OF_RANGE",
+            f"{param_type}的取值必须在 {lo} 到 {hi} 之间（收到 {value}）",
+            "分数类参数是 0–1 的比例。要表达「比基准高一倍」请改基准值，不要填 2。")
+
+    # 确认一条具体建议时，先把它校验干净再动 decision_params。
+    proposal: ParamProposal | None = None
+    if proposal_id:
+        proposal = db.get(ParamProposal, proposal_id)
+        if proposal is None:
+            raise ParamError("PROPOSAL_NOT_FOUND", "这条建议不存在",
+                             "刷新列表重取；建议值可能已被清理。")
+        if proposal.status != "pending":
+            raise ParamError(
+                "PROPOSAL_NOT_PENDING",
+                f"这条建议的状态是「{proposal.status}」，不能再确认",
+                "superseded = 已被更新的一轮建议取代；confirmed = 已经确认过了。"
+                "去列表里看最新的那条 pending。")
+        if proposal.expires_at and proposal.expires_at < now:
+            raise ParamError(
+                "PROPOSAL_EXPIRED", "这条建议已过期，不能确认",
+                "过期只能重算：重新跑一次归因，拿一份基于当前数据的建议。"
+                "确认过期建议 = 用旧数据替今天签字。")
 
     dp = None
     for cand in db.query(DecisionParam).filter(DecisionParam.param_type == param_type).all():
@@ -268,15 +387,28 @@ def apply_param(db: Session, *, param_type: str, template_id: int, value: float,
         db.add(dp)
     else:
         dp.value = round(float(value), 3)
-    stamp = {"kind": "manual_confirm", "by": operator.strip(),
-             "at": _now_utc().isoformat(timespec="seconds"),
-             "value": round(float(value), 3), "analysis_id": analysis_id}
+    stamp_at = now.isoformat(timespec="seconds")
+    stamp = {"kind": "manual_confirm", "by": operator.strip(), "at": stamp_at,
+             "value": round(float(value), 3), "analysis_id": analysis_id,
+             "proposal_id": proposal_id}
     dp.last_evidence_ids = list(dp.last_evidence_ids or []) + [stamp]
+    dp.confirmed_by = operator.strip()
+    dp.confirmed_at = now
+
+    if proposal is not None:
+        db.flush()                      # 先拿到 dp.id 再回填
+        proposal.status = "confirmed"
+        proposal.confirmed_by = operator.strip()
+        proposal.confirmed_at = now
+        proposal.confirmed_param_id = dp.id
+
     db.commit()
     db.refresh(dp)
     return {"id": dp.id, "param_type": dp.param_type, "scope": dp.scope,
             "value": dp.value, "confirmed_by": operator.strip(),
-            "confirmed_at": stamp["at"]}
+            "confirmed_at": stamp_at,
+            # 采纳的是哪条建议（没传就是 None）—— 界面要能显示"这条已采纳"
+            "proposal_id": proposal_id}
 
 
 def list_knowledge(db: Session, kind: str = "") -> list[dict]:
@@ -321,4 +453,10 @@ def list_params(db: Session) -> list[dict]:
         "updated_at": str(p.updated_at)[:19] if p.updated_at else None,
         # 确认痕迹（只读）：界面据此判断「这条参数有没有人工确认记录」
         "last_evidence_ids": list(p.last_evidence_ids or []),
+        # 最近一次人工确认（P9 收尾之三新增的独立列）。与上面那个 JSON 列表
+        # 不重复：JSON 保**完整历史**，这两列只存**最近一次**。
+        # ⚠️ 存量行为 None —— 它们从来没人确认过，别把 None 显示成"已确认"。
+        "confirmed_by": p.confirmed_by,
+        "confirmed_at": (p.confirmed_at.isoformat(timespec="seconds")
+                         if p.confirmed_at else None),
     } for p in q.all()]

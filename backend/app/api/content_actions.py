@@ -25,7 +25,9 @@
   也就没有"应用"这个动作可做。
 - 没有自动生成回执的入口 —— 回执必须写清 `decided_by`，服务层拒绝
   `system` / `auto` 这类占位名（DB 层同一条 CHECK 兜底）。
-- 没有"撤销/覆盖" —— 回执只追加，改主意就再登记一条。
+- 没有"撤销" —— 回执**只追加**，不改、不删。改主意是**再登记一条并指回旧的**
+  （``supersedes_id``），旧的那条仍在链上 —— 于是"这个商品改过几次主意"是
+  可数的，而不是被后一条悄悄覆盖掉。
 
 ⚠️ 路径守卫按**路径段**匹配：``/api/v1/content-actions`` 与
 ``/api/v1/content-evidence`` 是两个不同的段，前缀相同不代表同义
@@ -54,9 +56,11 @@ _STATUS_BY_CODE = {
     "BRIEF_NOT_FOUND": 404,
     "RECEIPT_NOT_FOUND": 404,
     "BASIS_NOT_FOUND": 404,
+    "SUPERSEDE_TARGET_NOT_FOUND": 404,
     "CROSS_PRODUCT_REF": 409,
     "NOT_A_LATER_ROUND": 409,
     "BRIEF_WITHOUT_PRODUCT": 409,
+    "ALREADY_SUPERSEDED": 409,
 }
 
 
@@ -84,6 +88,9 @@ class ReceiptIn(BaseModel):
     basis: list[str] = Field(..., min_length=1)
     #: 这条回执是在哪一轮内容之后做出的（可空）。
     from_brief_id: str | None = Field(None, max_length=36)
+    #: **改主意**时指向被取代的那条回执。不填 = 这是该议题的首条决定。
+    #: ⚠️ 它**不进**幂等键：同一份决定换个取代目标仍是同一份决定。
+    supersedes_id: str | None = Field(None, max_length=36)
     created_by: str | None = Field(None, max_length=64)
 
 
@@ -108,6 +115,7 @@ def create_receipt(payload: ReceiptIn, response: Response) -> dict:
             reason=payload.reason,
             basis=payload.basis,
             from_brief_id=payload.from_brief_id,
+            supersedes_id=payload.supersedes_id,
             created_by=payload.created_by,
         )
         if not created:

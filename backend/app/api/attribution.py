@@ -9,6 +9,13 @@ from ..services import attribution, knowledge
 
 router = APIRouter(prefix="/api/attribution", tags=["attribution"])
 
+#: 参数确认被拒时的状态码分流（默认 422 = 改请求再试）。
+_PARAM_STATUS_BY_CODE = {
+    "PROPOSAL_NOT_FOUND": 404,
+    "PROPOSAL_NOT_PENDING": 409,
+    "PROPOSAL_EXPIRED": 409,
+}
+
 
 @router.post("/run")
 def run_attribution(db: Session = Depends(get_db)):
@@ -142,6 +149,30 @@ def list_params(db: Session = Depends(get_db)):
     return {"ok": True, "data": {"items": knowledge.list_params(db)}}
 
 
+@router.get("/proposals")
+def list_proposals(status: str = "pending", limit: int = 50,
+                   db: Session = Depends(get_db)):
+    """**待确认**的参数建议值（P9 收尾之三：建议值落库后的读取口）。
+
+    为什么需要这个端点：`POST /run` 算出的建议值原来只活在响应里，刷新即失。
+    落库之后店主才能"关掉页面，明天回来接着看"。
+
+    `status` 传空串表示不过滤（审计要看全部）。**过期的不隐藏**，只把
+    `is_expired` 标出来 —— 隐藏会让人以为"没有建议"，而事实是"有建议但太旧"，
+    这两种情况该做的事完全不同。
+
+    ⚠️ 这里返回的每一行都是 **pending**：都**不是**生效值。
+    """
+    if limit < 1 or limit > 200:
+        raise HTTPException(422, detail={"code": "LIMIT_OUT_OF_RANGE",
+                                         "message": "limit 必须在 1–200 之间",
+                                         "hint": None})
+    items = knowledge.list_proposals(db, status=status, limit=limit)
+    return {"ok": True, "data": {"items": items,
+                                 "status_filter": status,
+                                 "count": len(items)}}
+
+
 class ParamApply(BaseModel):
     """人工确认一条生效参数。`operator` 必填且不能是系统占位名。"""
     param_type: str = "模板分"
@@ -149,6 +180,10 @@ class ParamApply(BaseModel):
     value: float
     operator: str
     analysis_id: int | None = None
+    #: 确认的是**哪一条建议**。传了就校验「存在 / 仍待确认 / 没过期」，
+    #: 并在库里留下"采纳了哪条建议"的轨迹。不传也允许 —— 店主可以不看建议直接给值，
+    #: 但那样事后无法回答"这个值是谁的建议"。
+    proposal_id: str | None = None
 
 
 @router.post("/params/apply")
@@ -162,6 +197,9 @@ def apply_param(payload: ParamApply, db: Session = Depends(get_db)):
     ⚠️ 这是显式动作，没有"自动确认"路径；`operator` 写系统占位名会被 422 拒绝。
     被拒时返回 `{code,message,hint}`（与 P9 其它接口同形），界面才能显示该怎么办，
     而不是只丢一句中文。
+
+    ⚠️ **过期建议不能确认**（`PROPOSAL_EXPIRED`）：确认两周前的建议值等于用旧数据
+    替今天签字。过期只能重算 —— 见 `GET /api/attribution/proposals`。
     """
     try:
         data = knowledge.apply_param(
@@ -171,9 +209,14 @@ def apply_param(payload: ParamApply, db: Session = Depends(get_db)):
             value=payload.value,
             operator=payload.operator,
             analysis_id=payload.analysis_id,
+            proposal_id=payload.proposal_id,
         )
     except knowledge.ParamError as e:
-        raise HTTPException(422, detail={"code": e.code, "message": str(e), "hint": e.hint})
+        # 状态码按错误码分流，与 P9 其它接口同口径：
+        #   422 = 改请求再试；404 = 对象不存在；409 = 状态不对，先去换一条。
+        # 一把全给 422 会让界面把"这条建议没了"也显示成"你填错了"。
+        raise HTTPException(_PARAM_STATUS_BY_CODE.get(e.code, 422),
+                            detail={"code": e.code, "message": str(e), "hint": e.hint})
     except ValueError as e:
         # 兜底：不让一个未分类的 ValueError 退化成"HTTP_422 + 空原因"
         raise HTTPException(422, detail={"code": "PARAM_APPLY_REJECTED",

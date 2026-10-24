@@ -154,11 +154,21 @@ def compute_receipt_hash(*, product_id: str, action: str, basis: list[str],
 def create_receipt(db: Session, *, product_id: str, action: str,
                    decided_by: str, reason: str | None = None,
                    basis: Any = None, from_brief_id: str | None = None,
+                   supersedes_id: str | None = None,
                    created_by: str | None = None) -> tuple[models.ContentActionReceipt, bool]:
     """登记一条**店主确认的**行动回执。
 
     返回 ``(回执, 是否新建)``。同一份决定重复提交返回**原回执**
     （``created=False``），不刷第二行。
+
+    ``supersedes_id``：店主**改主意**时指回被改的那条。三条约束：
+
+    1. 被指的回执必须存在（``SUPERSEDE_TARGET_NOT_FOUND``）；
+    2. 必须同商品（``CROSS_PRODUCT_REF``）—— 跨商品"取代"没有业务含义；
+    3. **被指的那条不能已经被别的回执取代过**（``ALREADY_SUPERSEDED``）。
+       允许的话，同一个旧决定会挂出两个"最新"，那等于取消取代关系本身。
+
+    链式取代（A→B→C）是**允许**的：改两次主意很正常，每次指回上一次。
     """
     if not product_id or not str(product_id).strip():
         raise ActionError("INVALID_FIELD", "product_id 不能为空")
@@ -196,6 +206,26 @@ def create_receipt(db: Session, *, product_id: str, action: str,
                               f"任务书 {from_brief_id} 不属于商品 {product_id}",
                               hint="一条回执只能挂在自己商品的任务书上")
 
+    # 「取代谁」：先校验干净，再决定要不要新建。
+    supersede_target = None
+    if supersedes_id:
+        supersede_target = db.get(models.ContentActionReceipt, str(supersedes_id))
+        if supersede_target is None:
+            raise ActionError("SUPERSEDE_TARGET_NOT_FOUND",
+                              f"被取代的回执 {supersedes_id} 不存在",
+                              hint="改主意要用**新回执**指回**旧回执**；旧的那条必须还在")
+        if str(supersede_target.product_id) != str(product_id):
+            raise ActionError("CROSS_PRODUCT_REF",
+                              "被取代的回执不属于同一个商品",
+                              hint="跨商品的「取代」没有业务含义 —— 两个商品的决定互不相干")
+        already = db.query(models.ContentActionReceipt).filter(
+            models.ContentActionReceipt.supersedes_id == supersede_target.id
+        ).one_or_none()
+        if already is not None:
+            raise ActionError("ALREADY_SUPERSEDED",
+                              f"回执 {supersede_target.id} 已经被 {already.id} 取代过",
+                              hint="请直接取代那条更新的回执（最新的一条才是当前决定）")
+
     receipt_hash = compute_receipt_hash(
         product_id=str(product_id), action=action, basis=tokens,
         decided_by=who, reason=reason)
@@ -211,6 +241,7 @@ def create_receipt(db: Session, *, product_id: str, action: str,
         decided_by=who, decided_at=_now(),
         reason=reason, basis=tokens, basis_count=len(tokens),
         from_brief_id=str(from_brief_id) if from_brief_id else None,
+        supersedes_id=str(supersede_target.id) if supersede_target else None,
         receipt_hash=receipt_hash, created_by=created_by,
         created_at=_now(),
     )
