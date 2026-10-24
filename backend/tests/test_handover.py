@@ -124,11 +124,19 @@ def test_verdict_vocabulary_has_no_pass():
     assert len(HO.VERDICTS) == 3
 
 
-def test_note_says_it_never_grants_a_pass():
-    """⚠️ 这里只扫源码文本，不"扫"自己 —— 一行 `assert ... or True` 是空断言。"""
-    src = _SERVICE.read_text(encoding="utf-8")
-    assert "**没有 PASS**" in src
-    assert "不回答「做得怎么样」" in src
+def test_note_says_it_never_grants_a_pass(db, tmp_path):
+    """⚠️ 这条**不扫自己**：断言看的是 ``build()`` 真正返回的 note。
+
+    前一版只 `read_text()` 源码里搜 `**没有 PASS**` —— 那是"文档里写了这句话"，
+    不是"接口真的这么答"。批量收尾（2026-10-24）把 note 里的 markdown 强调号去掉
+    （界面逐字渲染，`**` 会原样显示成星号），顺手把断言改成打在返回值上。
+    """
+    fx = FX.build_chain(db, tmp_path)
+    note = HO.build(db, fx["product"].id)["note"]
+    assert "没有 PASS" in note
+    assert "不回答「做得怎么样」" in note
+    # 界面逐字渲染这句 ⇒ 不允许出现 markdown 强调号
+    assert "**" not in note
 
 
 # ================================================================ 3. 派生：全链完整

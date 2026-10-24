@@ -247,6 +247,9 @@ def test_empty_store_is_not_a_pass(db):
     assert out["store_verdict"] is None
     assert len(out["checklist_extras"]) == len(HO.EXTRAS) > 0
     assert "空表不等于通过" in out["note"]
+    # 界面逐字渲染 note ⇒ 不许出现 markdown 强调号（第一版 `**空表不等于通过**`
+    # 在截图里就是两个星号原样躺在句中）
+    assert "**" not in out["note"]
     assert any("店铺整体是否通过验收" in s for s in out["not_evaluated"])
 
 
