@@ -340,6 +340,9 @@ def test_http_404_for_unknown_product(client):
 def test_route_is_its_own_namespace_and_get_only(client):
     paths = client.get("/openapi.json").json()["paths"]
     mine = [p for p in paths if p.split("/")[:4] == ["", "api", "v1", "handover"]]
-    assert mine == ["/api/v1/handover/{product_id}"], mine
+    # P9 批次 4 加了店铺级集合路径 `/api/v1/handover`（全店待办视图）。
+    # 这条断言跟着**合法变更**一起改，不是把红的改绿：它原本钉的是
+    # "移交件自成一个命名空间、且只有 GET"，这两条都没变。
+    assert sorted(mine) == ["/api/v1/handover", "/api/v1/handover/{product_id}"], mine
     for p in mine:
         assert set(paths[p]) == {"get"}, f"{p} 出现了非 GET 方法：{sorted(paths[p])}"

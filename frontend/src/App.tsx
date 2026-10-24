@@ -7,6 +7,7 @@ import DiscoveryPool from "./pages/DiscoveryPool";
 import EditingCenter from "./pages/EditingCenter";
 import ErrorBoundary from "./ErrorBoundary";
 import HandoverList from "./pages/HandoverList";
+import StoreTodos from "./pages/StoreTodos";
 import JobCenter from "./pages/JobCenter";
 import MetricsImport from "./pages/MetricsImport";
 import MultimodalBreakdown from "./pages/MultimodalBreakdown";
@@ -34,6 +35,7 @@ type Page =
   | "metrics"
   | "trace"
   | "handover"
+  | "store"
   | "receipts"
   | "params";
 
@@ -54,6 +56,7 @@ const PAGE_NAME: Record<Page, string> = {
   metrics: "指标导入与结论",
   trace: "全链路追溯",
   handover: "未完成项移交单",
+  store: "全店待办",
   receipts: "店主行动回执",
   params: "生效参数人工确认",
 };
@@ -165,6 +168,12 @@ export default function App() {
           📋 未完成项移交单
         </button>
         <button
+          className={`nav-item ${page === "store" ? "active" : ""}`}
+          onClick={() => setPage("store")}
+        >
+          🗂️ 全店待办
+        </button>
+        <button
           className={`nav-item ${page === "receipts" ? "active" : ""}`}
           onClick={() => setPage("receipts")}
         >
@@ -216,6 +225,8 @@ export default function App() {
             <TraceChain />
           ) : page === "handover" ? (
             <HandoverList />
+          ) : page === "store" ? (
+            <StoreTodos />
           ) : page === "receipts" ? (
             <ActionReceipts />
           ) : (

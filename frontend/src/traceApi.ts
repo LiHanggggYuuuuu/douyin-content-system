@@ -173,6 +173,50 @@ export function handover(productId: string): Promise<HandoverSheet> {
   return http<HandoverSheet>(`/api/v1/handover/${encodeURIComponent(productId)}`);
 }
 
+/** 全店视图里的一条待办：单品那栏的字段 + **它属于哪个商品**。
+ *  ⚠️ 同一 code 跨商品**不合并** —— 合并后点进任一条都找不到具体商品。 */
+export interface StoreTodo extends HandoverItem {
+  product_id: string;
+  product_name: string;
+}
+
+/** 一个商品在店铺视图里的**摘要**（不含 items —— 明细只有详情端点一个来源）。 */
+export interface StoreProductRow {
+  product_id: string;
+  name: string;
+  content_count: number;
+  verdict: string;
+  counts: Record<string, number>;
+  open_codes: string[];
+  blocking_codes: string[];
+}
+
+export interface StoreHandover {
+  ok: boolean;
+  schema_version: string;
+  products_total: number;
+  products_scanned: number;
+  truncated: boolean;
+  limit_products: number;
+  /** **恒为 null**：不给店铺级判定。理由见 `why_no_store_verdict`。 */
+  store_verdict: null;
+  why_no_store_verdict: string;
+  verdict_counts: Record<string, number>;
+  counts: Record<string, number>;
+  by_owner: { software: StoreTodo[]; owner: StoreTodo[]; external: StoreTodo[] };
+  /** 手册 §13 里链上无状态可查的事项。**店铺级只算一次**，不乘商品数。 */
+  checklist_extras: HandoverItem[];
+  products: StoreProductRow[];
+  products_without_content: { product_id: string; name: string }[];
+  coverage?: Record<string, unknown>;
+  not_evaluated?: unknown[];
+  note: string;
+}
+
+export function storeHandover(limitProducts = 200): Promise<StoreHandover> {
+  return http<StoreHandover>(`/api/v1/handover?limit_products=${limitProducts}`);
+}
+
 // ------------------------------------------------------------------ 行动回执
 export interface Receipt {
   id: string;

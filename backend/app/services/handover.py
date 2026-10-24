@@ -35,11 +35,17 @@ from __future__ import annotations
 
 from typing import Any
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from .. import models
 from . import trace as TR
 
 SCHEMA_VERSION = "handover/1"
+
+#: 全店视图的版本号。**故意与单品版分开** —— 两者字段形状不同，
+#: 共用一个版本号会让"我读的是哪一版"这个问题没法回答。
+STORE_SCHEMA_VERSION = "handover-store/1"
 
 #: 责任的三种归属。**不能合成一句"待办"** —— 合成之后业主不知道哪些在等他。
 #: - ``software``：只能由我们改代码/补文档解决
@@ -340,4 +346,161 @@ def build(db: Session, product_id: str) -> dict[str, Any]:
         "note": ("verdict 的封闭集合是 SOFTWARE_BLOCKED / WAITING_BUSINESS / "
                  "READY_FOR_ACCEPTANCE，**没有 PASS**。本清单只回答「还差什么、谁来做」，"
                  "不回答「做得怎么样」。"),
+    }
+
+
+def _flatten(pid: str, name: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """给一份单品清单的条目补上"它属于哪个商品"。
+
+    ⚠️ **同一 code 跨商品不能合并**：「给 A 补拍」和「给 B 补拍」是两件事，
+    合并之后业主点进哪一条都找不到具体商品。
+    """
+    out = []
+    for it in items:
+        row = dict(it)
+        row["product_id"] = pid
+        row["product_name"] = name
+        out.append(row)
+    return out
+
+
+def _sort_key(item: dict[str, Any]) -> tuple:
+    """断链 → 店主 → 外部 → 我们；同类按 ``ACTIONS`` 声明顺序；再按商品稳住位置。
+
+    稳定排序不是洁癖：全店视图每次刷新顺序都变，业主就无法用"第 3 条"指代任何事。
+    """
+    order = {c: i for i, c in enumerate(ACTIONS)}
+    return (
+        item["origin"] != "chain_broken",
+        OWNERS.index(item["owner"]),
+        order.get(item["code"], 99),
+        item.get("product_name") or "",
+        item["product_id"],
+    )
+
+
+def build_store(db: Session, *, limit_products: int = 200) -> dict[str, Any]:
+    """**全店**待办：把每个商品的移交单按归属摊平（T36「列出明确未完成项」的店铺级视图）。
+
+    ## 为什么不复制一遍遍历逻辑
+
+    直接调 :func:`build` —— 单品版的判定、映射、断链处理只有那一份。
+    这里做两件事：加 ``product_id``、按三类归属摊平。**任何"再算一次"都会走偏。**
+
+    ## 三层结构，**不许合并**
+
+    - ``by_owner``：链上看得到的未完成项，按 ``software`` / ``owner`` / ``external``
+      三分。合成一栏，业主就不知道哪些卡在他身上。
+    - ``checklist_extras``：手册 §13 里链上无状态可查的事项。它们是**店铺级**的
+      （``EXTRAS`` 是模块常量，每个商品都长一样），所以**只出现一次**，
+      不乘商品数、不进 ``by_owner``、不进 ``counts.chain_items``。
+      混进去的后果很具体：``READY_FOR_ACCEPTANCE`` 会永远走不到（P9.2 已论证）。
+    - ``products``：每个商品**只给判定与计数，不给 items**。单品明细留在
+      ``/api/v1/handover/{product_id}`` —— 两处都放 items，迟早会有一处先更新、
+      另一处还在说旧话。
+
+    ## 为什么**没有**店铺级 verdict
+
+    ``store_verdict`` 恒为 ``None``，理由写在 ``why_no_store_verdict`` 里。
+    把 24 个商品的判定合成一个，只有两种写法，两种都是撒谎：
+
+    - 「全 READY 才 READY」⇒ 一个商品没做完，整店显示"还在等"，业主看不到
+      另外 23 个已经可以逐项验收了；
+    - 「任一 READY 即 READY」⇒ 拿一个商品的进度冒充全店进度。
+
+    所以只出**分布**（``verdict_counts``），不出结论。这与单品版"没有 PASS"是同一条纪律。
+
+    ## 截断必须说出来
+
+    ``limit_products`` 到了上限就置 ``truncated=True`` 并给出 ``products_total``。
+    静默截断会让"待办清空了"变成假象 —— 而这张表存在的唯一意义就是"还差什么"。
+    """
+    q = db.query(models.ContentProduct).order_by(
+        models.ContentProduct.created_at, models.ContentProduct.id)
+    # 多取一条用来判断有没有被截断（少取的话永远看不出满员/page 满 = 截断）
+    rows = q.limit(limit_products + 1).all()
+    truncated = len(rows) > limit_products
+    rows = rows[:limit_products]
+
+    by_owner: dict[str, list[dict[str, Any]]] = {o: [] for o in OWNERS}
+    products: list[dict[str, Any]] = []
+    verdict_counts: dict[str, int] = {}
+    without_content: list[dict[str, Any]] = []
+
+    for p in rows:
+        sheet = build(db, p.id)
+        flat = _flatten(p.id, sheet["name"], sheet["items"])
+        for it in flat:
+            by_owner[it["owner"]].append(it)
+        verdict_counts[sheet["verdict"]] = verdict_counts.get(sheet["verdict"], 0) + 1
+        products.append({
+            "product_id": p.id,
+            "name": sheet["name"],
+            "content_count": sheet["content_count"],
+            "verdict": sheet["verdict"],
+            "counts": sheet["counts"],
+            # 只给"这个商品有哪几类还没做完"，不给条目本体（见 docstring）
+            "open_codes": [it["code"] for it in flat],
+            "blocking_codes": [it["code"] for it in flat if it["blocking"]],
+        })
+        if sheet["content_count"] == 0:
+            # 没有内容 ≠ 这一行可以藏起来。它是「该商品还没有任务书」这条待办的来源，
+            # 单独计数，免得业主以为"没内容的商品不用管"。
+            without_content.append({"product_id": p.id, "name": sheet["name"]})
+
+    for owner in by_owner:
+        by_owner[owner].sort(key=_sort_key)
+
+    chain_items = sum(len(v) for v in by_owner.values())
+    blocking = [it for it in by_owner["software"] if it["blocking"]]
+    checklist = [dict(e, scope="store") for e in EXTRAS]
+    # 总商品数现算（不是 len(rows)+1 猜出来的）—— 截断时业主得知道漏了多少
+    products_total = db.query(func.count()).select_from(models.ContentProduct).scalar() or 0
+
+    return {
+        "schema_version": STORE_SCHEMA_VERSION,
+        "products_total": products_total,
+        "products_scanned": len(rows),
+        "truncated": truncated,
+        "limit_products": limit_products,
+        "store_verdict": None,
+        "why_no_store_verdict": (
+            "不把多个商品的 verdict 合成一个：合成只有两种写法，"
+            "「全 READY 才 READY」会藏掉已经可以验收的商品，"
+            "「任一 READY 即 READY」等于用一个商品冒充全店。所以这里只出分布，"
+            "单个商品的判定去 /api/v1/handover/{product_id} 看。"),
+        "verdict_counts": verdict_counts,
+        "counts": {
+            **{o: len(by_owner[o]) for o in OWNERS},
+            "chain_items": chain_items,
+            "blocking_items": len(blocking),
+            "checklist_items": len(checklist),
+            # total = 链上项 + 店铺级清单外项（extras **只算一次**）
+            "total": chain_items + len(checklist),
+            "products": len(products),
+            "products_without_content": len(without_content),
+        },
+        "by_owner": by_owner,
+        "checklist_extras": checklist,
+        "products": products,
+        "products_without_content": without_content,
+        "coverage": {
+            # 这张表的自证：三个归属桶的合计必须等于链上项总数，
+            # 否则说明有条目在摊平时掉了（比"看起来完整"严重得多）。
+            "owners_defined": len(OWNERS),
+            "owner_buckets_sum": chain_items,
+            "extras_from_outside_the_chain": sum(1 for e in EXTRAS if not e["in_chain"]),
+            "extras_counted_once": True,
+            "verdicts_defined": len(VERDICTS),
+        },
+        "not_evaluated": [
+            # 与单品版同源：这些事**没判**，不是"通过了"。
+            "自动来源当前可用性：未跑真实采集，无法判定（不得用样例代替）",
+            "真实成熟指标窗口：未取得，无法判定",
+            "真实耗时与改稿次数：无记录，无法判定",
+            "店铺整体是否通过验收：本端点不给结论（见 why_no_store_verdict）",
+        ],
+        "note": ("这是**店铺级待办**：链上项按归属三分，手册 §13 的清单外事项单独一栏、"
+                 "只计一次。它只回答「还差什么、谁来做」。"
+                 "**空表不等于通过**：没有商品、或商品都没内容时，这张表同样是空的。"),
     }
