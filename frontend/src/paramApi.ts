@@ -37,6 +37,14 @@ export interface ParamRow {
   updated_at: string | null;
   /** 接口原样带出（服务端 `list_params`）。空数组 = 一次人工确认都没有。 */
   last_evidence_ids: ParamTrace[];
+  /**
+   * **最近一次**人工确认（P9 收尾之三新增的独立列）。
+   *
+   * ⚠️ 存量行这两个是 `null` —— 它们从来没人确认过。界面必须显示「无记录」，
+   * 不能因为 `value` 有数字就当成"已确认"（那是替历史补签字）。
+   */
+  confirmed_by: string | null;
+  confirmed_at: string | null;
 }
 
 export interface AppliedParam {
@@ -46,6 +54,39 @@ export interface AppliedParam {
   value: number;
   confirmed_by: string;
   confirmed_at: string;
+  /** 采纳的是哪条建议；没传就是 null。界面据此把那条建议标成「已采纳」。 */
+  proposal_id: string | null;
+}
+
+/**
+ * **落库的**建议值（`GET /api/attribution/proposals`）。
+ *
+ * 与 `ParamProposal`（`POST /run` 响应里的那个）是同一件事的两个时刻：
+ * 跑完归因拿到的是"刚算出来的"，这里读到的是"存下来的"。
+ * 后者才能跨会话 —— 这正是本批要解决的问题。
+ */
+export interface StoredProposal {
+  id: string;
+  param_type: string;
+  template_id: number;
+  current_value: number | null;
+  proposed_value: number;
+  sample_count: number;
+  locked: boolean;
+  source_analysis_id: number | null;
+  status: "pending" | "confirmed" | "superseded";
+  /**
+   * **派生字段**，不是状态。`status` 仍是 `pending`，只是到期了。
+   * 过期只能重算 —— 确认过期建议等于用两周前的业务数据替今天签字。
+   */
+  is_expired: boolean;
+  expires_at: string | null;
+  note: string | null;
+  superseded_by_id: string | null;
+  confirmed_by: string | null;
+  confirmed_at: string | null;
+  confirmed_param_id: number | null;
+  created_at: string | null;
 }
 
 /** 归因算出的**建议值**。`applied` 在类型层就写死 `false` —— 它不可能是 true。 */
@@ -88,11 +129,27 @@ export async function listParams(): Promise<ParamRow[]> {
   return r.data.items;
 }
 
+/**
+ * 读**已落库的**建议值。
+ *
+ * `status` 传空串 = 不过滤（审计要看全部）。默认只取 `pending`。
+ * ⚠️ 过期的不隐藏：接口照样返回，只把 `is_expired` 标出来 —— 隐藏会让人以为
+ * "没有建议"，而事实是"有建议但太旧"，这两件事该做的动作完全不同。
+ */
+export async function listProposals(status = "pending"): Promise<StoredProposal[]> {
+  const r = await http<{ ok: boolean; data: { items: StoredProposal[] } }>(
+    `/api/attribution/proposals?status=${encodeURIComponent(status)}`,
+  );
+  return r.data.items;
+}
+
 export function applyParam(payload: {
   param_type: string;
   template_id: number;
   value: number;
   operator: string;
+  /** 采纳哪条建议。传了就由服务端校验「仍 pending 且没过期」。 */
+  proposal_id?: string | null;
 }): Promise<AppliedParam> {
   return http<{ ok: boolean; data: AppliedParam }>("/api/attribution/params/apply", {
     method: "POST",

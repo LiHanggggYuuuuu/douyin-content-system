@@ -184,6 +184,11 @@ export interface Receipt {
   reason: string | null;
   basis: string[];
   from_brief_id: string | null;
+  /**
+   * **这条取代了哪一条**（店主改主意时）。`null` = 该议题的首条决定。
+   * 回执只追加：被取代的那条仍然在，链上能数出"改过几次主意"。
+   */
+  supersedes_id?: string | null;
   receipt_hash: string;
   cited_by?: { brief_id: string; note: string | null; via: string }[];
   cited_count?: number;
@@ -211,6 +216,14 @@ export interface NewReceipt {
   reason?: string | null;
   basis: string[];
   from_brief_id?: string | null;
+  /**
+   * **改主意**时指向被取代的那条回执。
+   *
+   * ⚠️ 它**不进幂等键**：同一份决定换个取代目标仍是同一份决定
+   * （否则"重复提交返回原回执"会在这条路径上失效）。
+   * 服务端会校验：目标存在 / 同商品 / 未被别的回执取代过。
+   */
+  supersedes_id?: string | null;
   created_by?: string | null;
 }
 

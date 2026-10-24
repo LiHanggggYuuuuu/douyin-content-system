@@ -25,11 +25,12 @@ import {
   applyParam,
   lastManual,
   listParams,
+  listProposals,
   runAttribution,
   type AppliedParam,
-  type ParamProposal,
   type ParamRow,
   type RunSummary,
+  type StoredProposal,
 } from "../paramApi";
 
 function fmt(v: unknown): string {
@@ -56,6 +57,18 @@ export default function ParamConfirm() {
 
   const [lastApplied, setLastApplied] = useState<AppliedParam | null>(null);
   const [run, setRun] = useState<RunSummary | null>(null);
+  /**
+   * **已落库的**建议值。这是本批（P9 收尾之三）的核心：建议值从"只活在
+   * POST /run 响应里"变成"存下来、关掉页面还能回来找"。
+   * `null` = 还没读到（不是"没有建议"）。
+   */
+  const [proposals, setProposals] = useState<StoredProposal[] | null>(null);
+  /**
+   * 表单当前挂在哪条建议上。确认时带给服务端，由它校验「仍 pending 且没过期」。
+   * ⚠️ 店主一旦手改了参数类型/模板 id，这个挂接就失效（见 `clearProposalLink`）——
+   * 否则会把"改了值"记成"采纳了那条建议"，两件不同的事被合成一件。
+   */
+  const [adoptedId, setAdoptedId] = useState<string | null>(null);
 
   const showError = (e: unknown) => {
     setError(e instanceof ApiError ? e : e instanceof Error ? e : new Error(String(e)));
@@ -67,9 +80,13 @@ export default function ParamConfirm() {
     setError(null);
     if (!keepNote) setNote(null);
     try {
-      setRows(await listParams());
+      // 两个都读：生效参数 + 已落库的建议。任一失败都算失败（不让界面半真半假）。
+      const [p, pv] = await Promise.all([listParams(), listProposals("pending")]);
+      setRows(p);
+      setProposals(pv);
     } catch (e) {
       setRows(null);
+      setProposals(null);
       showError(e);
     } finally {
       setBusy(false);
@@ -82,10 +99,13 @@ export default function ParamConfirm() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const clearProposalLink = () => setAdoptedId(null);
+
   const pick = (row: ParamRow) => {
     setParamType(row.param_type);
     setTemplateId(row.scope?.template_id == null ? "" : String(row.scope.template_id));
     setValue(String(row.value));
+    clearProposalLink();   // 从生效参数出发 ≠ 采纳某条建议
     setNote(
       `已把「${row.param_type} / 模板 ${fmt(row.scope?.template_id)}」填进下面的表单。` +
         `改完值、写上确认人，再点确认 —— 填进表单本身不改任何东西。`,
@@ -93,14 +113,16 @@ export default function ParamConfirm() {
     setLastApplied(null);
   };
 
-  const adopt = (p: ParamProposal) => {
+  const adopt = (p: StoredProposal) => {
     setParamType(p.param_type);
-    setTemplateId(p.scope?.template_id == null ? "" : String(p.scope.template_id));
+    setTemplateId(String(p.template_id));
     setValue(String(p.proposed_value));
+    setAdoptedId(p.id);
     setNote(
-      `已把建议值 ${num(p.proposed_value)} 填进表单。` +
+      `已把建议值 ${num(p.proposed_value)} 填进表单，并挂到这条建议上。` +
         `采用建议也要再确认一次 —— 建议值本身不会生效。`,
     );
+    setLastApplied(null);
   };
 
   const confirm = async () => {
@@ -127,8 +149,11 @@ export default function ParamConfirm() {
         template_id: tid,
         value: v,
         operator: operator.trim(),
+        // 只在这条建议仍挂在表单上时才传。传了服务端会校验过期/状态。
+        proposal_id: adoptedId,
       });
       setLastApplied(applied);
+      setAdoptedId(null);
       setNote(null);
       // 确认人**不清空**是为了让店主看清刚才用了谁的名字；下次提交前必须自己看一眼。
       await load(true);
@@ -218,6 +243,11 @@ export default function ParamConfirm() {
             <tbody>
               {rows.map((r) => {
                 const last = lastManual(r);
+                // 优先用**独立列**（P9 收尾之三加的 `confirmed_by`/`confirmed_at`）：
+                // 它只存最近一次，直读不用解 JSON。列没值时才回退到痕迹列表。
+                // 两者不一致说明有人绕过服务端直接写过库 —— 那就照实显示列里的值。
+                const who = r.confirmed_by ?? last?.by ?? null;
+                const when = r.confirmed_at ?? last?.at ?? null;
                 return (
                   <tr key={r.id}>
                     <td>{r.param_type}</td>
@@ -227,10 +257,10 @@ export default function ParamConfirm() {
                     <td>{r.locked_by_user ? "人工锁定" : "未锁定"}</td>
                     <td>{fmt(r.updated_at)}</td>
                     <td>
-                      {last ? (
+                      {who ? (
                         <>
-                          {fmt(last.by)}
-                          <div className="progress-text">{fmt(last.at)}</div>
+                          {fmt(who)}
+                          <div className="progress-text">{fmt(when)}</div>
                         </>
                       ) : (
                         <>
@@ -262,13 +292,25 @@ export default function ParamConfirm() {
       {/* ------------------------------------------------------------ 二、确认表单 */}
       <div className="card">
         <div className="section-title">二、确认一条参数（写完点确认才生效）</div>
+        {adoptedId && (
+          <div className="progress-text">
+            这次确认<b>挂在一条建议上</b>（建议 <code>{adoptedId.slice(0, 8)}…</code>）。
+            服务端会复核它是否<b>仍未确认且未过期</b>；任一条不成立就整笔拒绝。
+            改参数类型或模板 id 会脱开这条挂接（见「填进表单」旁的行为）。
+          </div>
+        )}
         <div className="meta-grid">
           <div>参数类型</div>
           <div>
             <select
               className="p9-field"
               value={paramType}
-              onChange={(e) => setParamType(e.target.value)}
+              onChange={(e) => {
+                setParamType(e.target.value);
+                // 换了参数类型，原来那条建议就不适用了 —— 脱开挂接，
+                // 否则会把「改了类型」记成「采纳了那条建议」。
+                clearProposalLink();
+              }}
             >
               {PARAM_TYPES.map((t) => (
                 <option key={t} value={t}>
@@ -284,7 +326,10 @@ export default function ParamConfirm() {
               className="p9-field"
               placeholder="模板 id（数字）"
               value={templateId}
-              onChange={(e) => setTemplateId(e.target.value)}
+              onChange={(e) => {
+                setTemplateId(e.target.value);
+                clearProposalLink();   // 换了模板 = 换了一条建议，脱开挂接
+              }}
             />
             <div className="progress-text">
               同一 (参数类型, 模板 id) 只有一行：再确认就是<b>改这一行</b>，不会越确认越多行。
@@ -361,71 +406,71 @@ export default function ParamConfirm() {
       </div>
 
       {/* ------------------------------------------------------------ 三、建议值 */}
-      <div className="card">
+      {/* `p9-proposals-card` 是给探针的：这一页上「已生效」三个字在别的卡片里
+          是**合法**的（刚确认成功那条的回执），全文查就会误判成"把建议说成已生效"。 */}
+      <div className="card p9-proposals-card">
         <div className="section-title">
-          三、归因算出的建议值（不是生效值）
+          三、已落库的建议值（不是生效值；关掉页面也还在）
         </div>
-        {!run ? (
-          <div className="progress-text">
-            点上面的「算一次建议值」才会跑归因。
-            ⚠️ 那不是只读接口：它会归档一条分析，可能沉淀候选知识 —— 不是"看一眼"。
-          </div>
-        ) : run.gated ? (
+        <div className="progress-text">
+          这些建议<b>存在库里</b>，随时可以回来看、来确认 —— 不再是"只在算完那一屏才有"。
+          每条的 <code>status</code> 都是 <b>pending</b>；有效期 <b>7 天</b>，过期
+          <b>只能重算</b>。到期与否是<b>算出来的</b>（不是存的状态），所以不会出现
+          "时间过了但系统还说没过期"。
+        </div>
+        {proposals === null ? (
+          <div className="empty">读不到建议值（原因见上面那条错误提示）。</div>
+        ) : proposals.length === 0 ? (
           <div className="empty">
-            样本不足，这次<b>没有建议值</b>（{run.gate_note}）。
-            没有建议值 <b>≠</b> 参数不用改 —— 只表示这批数据还不足以支撑一个建议。
-          </div>
-        ) : run.param_proposals.length === 0 ? (          <div className="empty">
-            这次归因没有产出任何模板分建议（没有可比的模板）。
-            没有建议 <b>≠</b> 参数都对。
+            还没有<b>待确认</b>的建议值。点上面的「算一次建议值」会跑归因并把这批建议
+            <b>落库</b>。没有建议 <b>≠</b> 参数都对 —— 也可能只是还没算过。
           </div>
         ) : (
-          <>
-            <div className="progress-text">
-              下面每一行的 <code>applied</code> 都是 <b>false</b>：它们是<b>建议</b>，
-              库里一个字节都没动。采用也只是把数字填进上面的表单，还要再确认一次。
-            </div>
-            <table className="p9-table p9-table-proposals">
-              <thead>
-                <tr>
-                  <th>模板</th>
-                  <th>当前值</th>
-                  <th>衰减后</th>
-                  <th>建议值</th>
-                  <th>样本</th>
-                  <th>说明</th>
-                  <th>操作</th>
+          <table className="p9-table p9-table-proposals">
+            <thead>
+              <tr>
+                <th>模板</th>
+                <th>当前生效值</th>
+                <th>建议值</th>
+                <th>样本</th>
+                <th>到期</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {proposals.map((p) => (
+                <tr key={p.id}>
+                  <td>
+                    {fmt(p.template_id)}
+                    {p.locked ? <div className="progress-text">（人工锁定，仅供参考）</div> : null}
+                  </td>
+                  <td>{num(p.current_value)}</td>
+                  <td>
+                    <b>{num(p.proposed_value)}</b>
+                  </td>
+                  <td>{fmt(p.sample_count)}</td>
+                  <td>{p.is_expired ? <b>已过期</b> : fmt(p.expires_at)}</td>
+                  <td>
+                    <button
+                      className="btn sm"
+                      onClick={() => adopt(p)}
+                      disabled={busy || p.is_expired}
+                      title={p.is_expired ? "过期只能重算，不能确认" : "只填进表单，不生效"}
+                    >
+                      {p.is_expired ? "已过期，需重算" : "填进表单"}
+                    </button>
+                  </td>
                 </tr>
-              </thead>
-              <tbody>
-                {run.param_proposals.map((p) => (
-                  <tr key={`${p.param_type}-${p.scope?.template_id}`}>
-                    <td>{fmt(p.scope?.template_id)}</td>
-                    <td>{num(p.current_value)}</td>
-                    <td>{num(p.decayed_value)}</td>
-                    <td>
-                      <b>{num(p.proposed_value)}</b>
-                    </td>
-                    <td>{fmt(p.sample_count)}</td>
-                    <td>
-                      {p.note}
-                      {p.locked ? <div className="progress-text">（人工锁定）</div> : null}
-                    </td>
-                    <td>
-                      <button
-                        className="btn sm"
-                        onClick={() => adopt(p)}
-                        disabled={busy}
-                        title="只填进表单，不生效"
-                      >
-                        填进表单
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </>
+              ))}
+            </tbody>
+          </table>
+        )}
+
+        {run && run.gated && (
+          <div className="progress-text">
+            这次归因<b>样本不足</b>（{run.gate_note}），所以没有产出新建议。
+            样本不足 <b>≠</b> 参数不用改 —— 只表示这批数据还撑不起一个建议。
+          </div>
         )}
 
         {run && run.due_reviews.length > 0 && (

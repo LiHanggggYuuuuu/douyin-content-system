@@ -42,6 +42,13 @@ export default function ActionReceipts() {
   const [reason, setReason] = useState("");
   const [basisText, setBasisText] = useState("");
   const [fromBriefId, setFromBriefId] = useState("");
+  /**
+   * **改主意**时填被取代的那条回执 id。
+   *
+   * ⚠️ 这里刻意**不做"改主意"按钮**：回执只追加，改主意永远是"再登记一条新的"。
+   * 有按钮就会有人以为能原地改 —— 那就把审计链改成了可变记录。
+   */
+  const [supersedesId, setSupersedesId] = useState("");
 
   // 挂引用：选中的回执 + 目标任务书
   const [linkingId, setLinkingId] = useState<string | null>(null);
@@ -95,6 +102,7 @@ export default function ActionReceipts() {
         reason: reason.trim() || null,
         basis,
         from_brief_id: fromBriefId.trim() || null,
+        supersedes_id: supersedesId.trim() || null,
       });
       setNote(
         out.created
@@ -103,6 +111,7 @@ export default function ActionReceipts() {
       );
       setBasisText("");
       setReason("");
+      setSupersedesId("");
       await load(productId);
     } catch (e) {
       showError(e);
@@ -246,6 +255,24 @@ export default function ActionReceipts() {
               用来判断"下一轮"是否真的更晚。留空则按时间先后判定。
             </div>
           </div>
+
+          <div>取代哪一条（改主意才填）</div>
+          <div>
+            <input
+              className="p9-field"
+              placeholder="被取代的回执 id（可空）"
+              value={supersedesId}
+              onChange={(e) => setSupersedesId(e.target.value)}
+              style={{ minWidth: 300 }}
+            />
+            <div className="progress-text">
+              改主意<b>不是原地改</b>：旧的那条永远留着，新的一条指回它 ——
+              这样"改过几次主意"是能数出来的。服务端会拒三种情况：
+              目标不存在（<code>SUPERSEDE_TARGET_NOT_FOUND</code>）、
+              跨商品（<code>CROSS_PRODUCT_REF</code>）、
+              目标已被别的回执取代过（<code>ALREADY_SUPERSEDED</code>）。
+            </div>
+          </div>
         </div>
 
         <div className="toolbar">
@@ -281,6 +308,7 @@ export default function ActionReceipts() {
                   <th>时间</th>
                   <th>理由</th>
                   <th>依据</th>
+                  <th>取代关系</th>
                   <th>被哪几轮引用</th>
                   <th>操作</th>
                 </tr>
@@ -300,6 +328,15 @@ export default function ActionReceipts() {
                             <code>{b}</code>
                           </div>
                         ))}
+                      </td>
+                      <td>
+                        {r.supersedes_id ? (
+                          <>
+                            取代 <code>{r.supersedes_id.slice(0, 8)}…</code>
+                          </>
+                        ) : (
+                          <span>—（首条）</span>
+                        )}
                       </td>
                       <td>
                         {cited.length === 0 ? (
