@@ -1,3 +1,18 @@
+# 抖音内容自动化生产系统 · 后端运行时依赖
+#
+# 安装：pip install -r requirements.txt
+# 功能增强项（字幕/节拍/素材探测）另见 requirements-optional.txt —— 不装也能启动。
+#
+# ⚠️ 2026-10-26 补齐：alembic / pymediainfo / numpy 此前**没有声明**。
+#    旧文件照着装完，`import app.main` 直接 ImportError，服务起不来。
+#    判据不是「这台机器能跑」（能跑是因为历史上手动装过），
+#    而是「换台机器照这份文件装，能不能跑」。
+#
+# 这份文件里的每一条，都在 `import app.main` 时**必然被加载或必然需要存在**；
+# 只在某个功能被点击时才用到的，去 requirements-optional.txt。
+# 这个分界由 tests/test_declared_dependencies.py 按「是否模块级 import」自动核对，
+# 不靠人记。
+
 fastapi>=0.115.0
 uvicorn[standard]>=0.30.0
 sqlalchemy>=2.0.30
@@ -8,3 +23,23 @@ aiofiles>=23.2.0
 python-dotenv>=1.0.0
 openai>=1.40.0
 opencv-python-headless==4.10.0.84
+
+# 数据库迁移。app/bootstrap.py 在启动生命周期里调用 ensure_schema，
+# 而 migrations.py 顶层 `from alembic import ...` —— 缺它启动第一步就崩。
+alembic>=1.13.0
+
+# 剪映草稿素材探测。app/services/jianying_draft/local_materials.py 顶层
+# `import pymediainfo`，而该包被 api/editing.py 的路由链在 `import app.main`
+# 时整条加载 —— 缺它连启动都过不去，不是「用到才报错」。
+pymediainfo>=6.1.0
+
+# cv2 的图像矩阵运算直接用 numpy（app/services/ai.py、beat.py、multimodal/vision.py）。
+# numpy 会被 opencv 顺带装上，但源码直接 import 的包必须直接声明，
+# 否则哪天换了 opencv 版本、依赖树变了，报错点会出现在很难联想的地方。
+numpy>=1.26.0
+
+# PostgreSQL 驱动（psycopg v3）。DATABASE_URL 写的是 postgresql+psycopg://，
+# SQLAlchemy 按 URL scheme **动态**导入驱动，源码里没有一句 `import psycopg`，
+# 所以任何「扫 import」的检查都抓不到它 —— 而缺它 create_engine 就抛
+# `No module named 'psycopg'`，服务起不来。这是最容易被漏掉的一类依赖。
+psycopg[binary]>=3.1.0

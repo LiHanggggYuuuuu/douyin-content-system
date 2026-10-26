@@ -1,0 +1,21 @@
+# 功能增强依赖（可选）
+#
+# 装：pip install -r requirements-optional.txt
+#
+# 不装也能启动服务；只是用到对应功能时会明确报「依赖缺失」，
+# 而不是静默降级成错误结果。
+#
+# 这三个包在源码里都是**函数体内延迟导入**，不在 `import app.main` 的链上 ——
+# 这是它们能放在这里的唯一理由。哪天有人把 import 提到模块顶层，
+# tests/test_declared_dependencies.py 会立刻变红，把它赶回 requirements.txt。
+
+# 字幕自动转写（app/services/subtitle.py 里的 `from faster_whisper import WhisperModel`）。
+# 体量较大：会带入 ctranslate2 / onnxruntime / tokenizers；GPU 转写还要 CUDA 运行库
+# （2026-10-02 实测根因：缺 cublas64_12.dll 时 device="cuda" 起不来，代码已能回落 CPU）。
+faster-whisper>=1.0.0
+
+# 节拍/音频特征分析（app/services/beat.py）。依赖 numba，对 numpy 版本敏感。
+librosa>=0.10.0
+
+# 素材帧与时长探测（app/services/jianying_draft/local_materials.py）。
+imageio>=2.34.0
