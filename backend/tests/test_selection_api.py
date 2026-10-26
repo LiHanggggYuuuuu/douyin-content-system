@@ -76,6 +76,44 @@ def test_status_reports_reachable_source_and_write_refused(client, wired):
     assert body["warnings"] == []
 
 
+def test_status_ok_when_source_has_records(client, wired):
+    """有数据的库：code 为空、has_records=True、行数如实报出。"""
+    wired()
+    body = client.get("/api/v1/selection/status").json()
+
+    assert body["probe"]["code"] is None
+    assert body["probe"]["has_records"] is True
+    assert body["probe"]["row_counts"]["products"] == 2
+    assert body["warnings"] == []
+
+
+def test_status_flags_empty_source(client, wired):
+    """空 schema 库：能读、列齐、拒写自证都通过，但同步会产出 0 条。
+
+    只报 reachable=True 会让界面显示「可用（只读）」，把「指错了库」读成
+    「源库没东西」。必须单独报 SOURCE_EMPTY。
+    """
+    wired(products=[], trends=[], categories=[])
+    body = client.get("/api/v1/selection/status").json()
+
+    assert body["probe"]["reachable"] is True, "能打开就是能打开，不篡改可达语义"
+    assert body["probe"]["code"] == "SOURCE_EMPTY"
+    assert body["probe"]["has_records"] is False
+    assert body["probe"]["row_counts"] == {"products": 0, "trends": 0, "categories": 0}
+    assert any("SOURCE_EMPTY" in w for w in body["warnings"])
+    assert body["fix_hints"], "空库必须给出可执行的修复提示"
+
+
+def test_status_does_not_report_empty_when_columns_missing(client, wired):
+    """缺列时不报 SOURCE_EMPTY：那是另一种病，混报会让人以为是数据问题。"""
+    wired(product_columns=("id",), products=[], trends=[], categories=[])
+    body = client.get("/api/v1/selection/status").json()
+
+    assert body["probe"]["code"] != "SOURCE_EMPTY"
+    assert body["probe"]["missing_required_columns"], "缺列仍要如实报出"
+    assert not any("SOURCE_EMPTY" in w for w in body["warnings"])
+
+
 def test_status_when_source_not_configured(client, monkeypatch):
     monkeypatch.setattr(config, "SELECTION_SOURCE_PATH", "", raising=False)
     monkeypatch.setattr(config, "SELECTION_SOURCE_PATH_DISCOVERY", "unset", raising=False)

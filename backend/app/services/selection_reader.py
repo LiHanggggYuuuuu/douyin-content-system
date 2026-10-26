@@ -395,6 +395,24 @@ class SelectionReader:
             missing_review_columns=missing_review,
         )
 
+    def inspect_row_counts(self, conn: sqlite3.Connection) -> dict[str, int]:
+        """各必需表的行数（只读 COUNT(*)）。
+
+        存在的理由：``inspect_columns`` 只回答「表与列在不在」，回答不了「里面有没有行」。
+        一个空 schema 库能通过列检查、通过拒写自证，看起来完全正常，同步却产出 0 条。
+        探针必须能区分「可达且有内容」与「可达但是空库」——否则界面报「已接通」而
+        同步结果是空的，读起来像「源库没东西」而不是「指错了库」。
+        """
+        existing = self._tables(conn)
+        counts: dict[str, int] = {}
+        for table in REQUIRED_COLUMNS:       # 表名来自模块常量，非外部输入
+            if table not in existing:
+                counts[table] = 0
+                continue
+            row = conn.execute(f'SELECT COUNT(*) AS n FROM "{table}"').fetchone()
+            counts[table] = int(row["n"] or 0)
+        return counts
+
     def _row_to_record(self, row: sqlite3.Row, kind: str) -> SourceRecord:
         keys = set(row.keys())
         if kind == "products":

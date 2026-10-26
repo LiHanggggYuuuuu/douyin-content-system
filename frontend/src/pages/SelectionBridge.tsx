@@ -116,6 +116,15 @@ export default function SelectionBridge() {
 
   const probe = status?.probe;
   const reachable = probe?.reachable === true;
+  // 可达 ≠ 有数据：空 schema 库能通过列检查与拒写自证。
+  // 只判 reachable 会让界面显示「可用（只读）」，同步却是 0 条。
+  const sourceEmpty = reachable && probe?.code === "SOURCE_EMPTY";
+  const rowCounts = probe?.row_counts;
+  const rowCountsText = rowCounts
+    ? Object.entries(rowCounts)
+        .map(([t, n]) => `${t}=${n}`)
+        .join(" / ")
+    : "—";
 
   return (
     <div>
@@ -150,9 +159,13 @@ export default function SelectionBridge() {
             {status === null
               ? "—"
               : reachable
-                ? "可用（只读）"
+                ? sourceEmpty
+                  ? "可用但源库为空（SOURCE_EMPTY）"
+                  : "可用（只读）"
                 : `不可用（${fmt(probe?.code)}）`}
           </div>
+          <div>源库行数</div>
+          <div>{rowCountsText}</div>
           <div>拒写自证</div>
           <div>
             {probe?.write_refused === true

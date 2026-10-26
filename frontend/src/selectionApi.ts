@@ -29,6 +29,10 @@ export interface SelectionProbe {
   message: string | null;
   hint: string | null;
   write_refused?: boolean;
+  /** 各必需表的行数。可达 ≠ 有数据：空 schema 库也能通过列检查。 */
+  row_counts?: Record<string, number>;
+  /** 必需表里有没有行。false 时 code 为 SOURCE_EMPTY。 */
+  has_records?: boolean;
   missing_required_columns?: Record<string, string[]>;
   missing_optional_columns?: Record<string, string[]>;
   missing_review_columns?: string[];

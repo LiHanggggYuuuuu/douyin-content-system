@@ -71,6 +71,7 @@ def _probe(path: str) -> dict[str, Any]:
         try:
             SelectionReader.assert_write_refused(conn)
             columns = reader.inspect_columns(conn)
+            row_counts = reader.inspect_row_counts(conn)
         finally:
             conn.close()
     except SelectionSourceError as exc:
@@ -80,12 +81,21 @@ def _probe(path: str) -> dict[str, Any]:
         return {"reachable": False, "code": "SOURCE_UNAVAILABLE",
                 "message": repr(exc), "hint": "检查源库文件是否可读"}
 
+    # 可达 ≠ 有数据。空 schema 库能通过列检查与拒写自证，界面会显示「已接通」，
+    # 同步却产出 0 条 —— 这等于用「空」冒充「正常」。缺列时不报空：那是另一种病，
+    # 已有 SCHEMA_MISMATCH 信号，两者混报会让人以为是数据问题。
+    empty = not columns.missing_required and not any(row_counts.values())
+
     return {
         "reachable": True,
-        "code": None,
-        "message": None,
-        "hint": None,
+        "code": "SOURCE_EMPTY" if empty else None,
+        "message": ("源库可读，但三张必需表都是 0 行：同步会产出 0 条记录"
+                    if empty else None),
+        "hint": ("确认 SELECTION_SOURCE_PATH 指向的是有数据的选品库，"
+                 "而不是迁移后留下的空 schema 库" if empty else None),
         "write_refused": True,
+        "row_counts": row_counts,
+        "has_records": not empty,
         "missing_required_columns": {
             t: list(cols) for t, cols in columns.missing_required.items()
         },
@@ -172,6 +182,14 @@ def selection_status() -> dict[str, Any]:
     hints: list[str] = []
     if not probe["reachable"]:
         warnings.append(f"来源当前不可用（{probe['code']}）：{probe['message']}")
+        if probe.get("hint"):
+            hints.append(probe["hint"])
+    elif probe.get("code") == "SOURCE_EMPTY":
+        # 能读 ≠ 有数据：不报这一条，界面会显示「可用（只读）」，同步结果却是 0 条
+        warnings.append(
+            "源库可读但必需表都是 0 行（SOURCE_EMPTY）："
+            f"{probe['message']}；各表行数 {probe.get('row_counts')}"
+        )
         if probe.get("hint"):
             hints.append(probe["hint"])
     if probe.get("missing_required_columns"):
