@@ -73,6 +73,7 @@ _ERROR_STATUS = {
     "PLAN_NOT_FOUND": 404,
     # T23 渲染：缺必需段是**状态冲突**（计划本身合法，只是不具备渲染条件）⇒ 409
     "PLAN_NEEDS_INPUT": 409,
+    "PLAN_PRODUCTION_BLOCKED": 409,
     # 素材文件缺失：同样是"当前状态不允许"，不是请求写错 ⇒ 409
     "ASSET_FILE_MISSING": 409,
     # T35：计划批准后输入已变 ⇒ 状态冲突（计划本身合法，只是**不能再按旧批准渲染**）⇒ 409

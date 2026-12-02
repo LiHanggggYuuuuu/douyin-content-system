@@ -42,6 +42,8 @@ async def lifespan(app: FastAPI):
     # P1：schema 权威是 Alembic，启动只走受控迁移入口。
     # 迁移失败必须让启动失败，不能在结构不明的库上继续服务。
     bootstrap.bootstrap_database(session_factory=SessionLocal)
+    from .services import task_queue
+    task_queue.recover_interrupted()
 
     # P1.3 作业执行循环 —— P4 批次 5 补上**接线**（底座早就在了，缺的是这三件事：
     # 注册 handler / 起循环 / 有生产者；理由见 services/job_handlers.py 的模块注释）。
@@ -87,7 +89,7 @@ async def lifespan(app: FastAPI):
         job_runtime.unregister()
 
 
-app = FastAPI(title="抖音内容自动化生产系统", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="抖音内容自动化生产系统", version="0.1.1", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,

@@ -287,6 +287,8 @@ export interface DegradeReport {
 export interface VideoOut {
   id: number;
   template_id: number | null;
+  plan_id: string | null;
+  draft_path: string | null;
   asset_ids: number[];
   file_path: string | null;
   status: string;

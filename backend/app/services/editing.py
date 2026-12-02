@@ -2,9 +2,10 @@
 
 流程：时间轴分配 → 素材选材（标签/语义匹配，人货同框优先）→ 统一转码 → 拼接
       → 口播字幕烧录 → 输出 mp4 + video_outs 落库。
-务实降级：硬切转场（无特效），口播素材有语音段才烧字幕；失败不中断返回错误原因。
+务实降级：硬切转场（无特效），口播素材有语音段才烧字幕；失败交任务边界记录。
 """
 import logging
+import math
 import re
 import shutil
 import subprocess
@@ -13,9 +14,12 @@ from pathlib import Path
 
 from .. import config
 from ..models import Asset, Template, VideoOut
-from . import beat, bgm, subtitle
+from . import asset_index, beat, bgm, subtitle
 
 logger = logging.getLogger(__name__)
+
+# PRD 8：单模板上限，首次提交、重试和后台执行共用。
+MAX_VIDEOS_PER_TEMPLATE = 20
 
 _OUT_DIR = config.DATA_DIR / "outs"
 _OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -28,6 +32,84 @@ _SEGMENT_PREF = {
     "价格": ["价格价值展示", "口播讲解"],
     "转化": ["价格价值展示", "口播讲解", "人货同框"],
 }
+
+
+def production_assets(db, assets: list[Asset]) -> list[Asset]:
+    """旧选材池也使用统一生产门槛；混合库只选合规项。"""
+    ids = [a.id for a in assets]
+    eligible = set(asset_index.production_candidate_ids(db, ids))
+    ready = [a for a in assets if a.id in eligible and a.status == "ready"]
+    if ready:
+        return ready
+    decision = asset_index.check_assets_for_production(db, ids)
+    if not decision.ok:
+        raise asset_index.AssetIndexError(decision.code, decision.message, decision.ui_action)
+    reasons = []
+    for a in assets:
+        readiness = asset_index.assess_asset_readiness(db, a)
+        reasons.extend(readiness.as_dict()["missing_labels"])
+    detail = "、".join(dict.fromkeys(reasons)) if reasons else "需先在素材库确认为就绪"
+    raise asset_index.AssetIndexError("NO_PRODUCTION_ASSETS", f"没有可用于生产的就绪素材：{detail}")
+
+
+def prepare_compose(db, template_id: int) -> tuple[Template, list[Asset]]:
+    """首次提交、重试与执行共用同一组当前状态门控。"""
+    db.expire_all()
+    template = db.get(Template, template_id)
+    if template is None:
+        raise asset_index.AssetIndexError("TEMPLATE_NOT_FOUND", "模板不存在")
+    if template.status not in ("定型", "实验"):
+        raise asset_index.AssetIndexError(
+            "TEMPLATE_NOT_READY", f"仅「定型/实验」模板可成片（当前: {template.status}）")
+    made = db.query(VideoOut).filter(VideoOut.template_id == template.id,
+                                     VideoOut.status.in_(["待微调", "已发布"])).count()
+    if made >= MAX_VIDEOS_PER_TEMPLATE:
+        raise asset_index.AssetIndexError(
+            "TEMPLATE_OUTPUT_LIMIT", f"该模板已成片 {made} 条，达到单模板上限 {MAX_VIDEOS_PER_TEMPLATE}，请换模板（防批量同质）")
+    assets = db.query(Asset).filter(Asset.status == "ready").all()
+    return template, production_assets(db, assets)
+
+
+def validate_segments_for_production(db, segments: list[dict]) -> None:
+    """按实际文件及裁切区间重检，旧成片不因历史可读而获得新生成豁免。"""
+    db.expire_all()
+    if not segments or any(s.get("asset_id") in (None, "") for s in segments):
+        raise asset_index.AssetIndexError("ASSET_NOT_FOUND", "成片段落缺少素材身份，需重新选材生成")
+    decision = asset_index.check_assets_for_production(db, [s["asset_id"] for s in segments])
+    if not decision.ok:
+        raise asset_index.AssetIndexError(decision.code, decision.message, decision.ui_action)
+    for seg in segments:
+        source = db.get(Asset, int(seg["asset_id"]))
+        if source.status != "ready":
+            raise asset_index.AssetIndexError("ASSET_NOT_READY", f"素材 {source.id} 尚未就绪")
+        if not seg.get("file") or Path(seg["file"]).resolve() != Path(source.file_path).resolve():
+            raise asset_index.AssetIndexError("ASSET_FILE_MISMATCH", f"素材 {source.id} 的段落文件与素材库不一致")
+        # 旧段落未记 start_ts 时，旧渲染器的明确语义就是从原片 0 秒开始。
+        try:
+                start_ms = round(float(seg["start_ts"] if "start_ts" in seg else 0) * 1000, 6)
+                duration_ms = round(float(seg["duration"]) * 1000, 6)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise asset_index.AssetIndexError("SHOT_TIME_INVALID", "段落缺少合法裁切区间，需重新生成") from exc
+        end_ms = start_ms + duration_ms
+        if not math.isfinite(start_ms) or not math.isfinite(duration_ms) or start_ms < 0 or duration_ms <= 0:
+            raise asset_index.AssetIndexError("SHOT_TIME_INVALID", "段落裁切区间非法，需重新生成")
+        shots = asset_index.list_shots(db, source.id)
+        overlaps = [s for s in shots if s.start_ms < end_ms and s.end_ms > start_ms]
+        shot_check = asset_index.check_shots_for_production(db, [s.id for s in overlaps])
+        if not shot_check.ok:
+            raise asset_index.AssetIndexError(shot_check.code, shot_check.message, shot_check.ui_action)
+        if seg.get("shot_id") and not any(s.id == str(seg["shot_id"]) and
+                                                  s.start_ms <= start_ms and s.end_ms >= end_ms
+                                                  for s in overlaps):
+            raise asset_index.AssetIndexError("SHOT_TIME_INVALID", "段落区间与所选镜头不一致，需重新选材")
+        covered_until = start_ms
+        for shot in overlaps:
+            if shot.start_ms > covered_until:
+                break
+            covered_until = max(covered_until, shot.end_ms)
+        if covered_until < end_ms:
+            raise asset_index.AssetIndexError("SHOT_TIME_INVALID", f"素材 {source.id} 的段落区间没有完整覆盖于可用镜头")
+        production_assets(db, [source])
 
 
 def _parse_segment_range(start_str: str) -> float:
@@ -142,40 +224,6 @@ def _pick_beat_source(ready_assets: list[Asset]) -> float:
     return 0.0
 
 
-def _detect_lead_start(file_path: str, has_audio: bool, duration: float) -> float:
-    """检测素材开头低质量段（黑屏/静音），返回精华起点（秒）。默认 0，上限 30% 时长。"""
-    lead = 0.0
-    cap = max(0.0, duration * 0.3)
-    # 黑屏检测
-    try:
-        r = subprocess.run(
-            [config.FFMPEG_BIN, "-i", file_path, "-vf", "blackdetect=d=0.1:pic_th=0.98",
-             "-an", "-f", "null", "-"],
-            capture_output=True, text=True, timeout=30,
-            encoding="utf-8", errors="ignore",
-        )
-        m = re.search(r"black_start:\s*0\D*?black_end:\s*([\d.]+)", r.stderr)
-        if m:
-            lead = max(lead, float(m.group(1)))
-    except Exception:
-        pass
-    # 静音检测（有音频素材）
-    if has_audio:
-        try:
-            r = subprocess.run(
-                [config.FFMPEG_BIN, "-i", file_path, "-af",
-                 "silencedetect=noise=-40dB:d=0.3", "-f", "null", "-"],
-                capture_output=True, text=True, timeout=30,
-                encoding="utf-8", errors="ignore",
-            )
-            m = re.search(r"silence_start:\s*0\D*?silence_end:\s*([\d.]+)", r.stderr)
-            if m:
-                lead = max(lead, float(m.group(1)))
-        except Exception:
-            pass
-    return round(min(lead, cap), 2)
-
-
 def _ensure_faststart(path: Path) -> Path:
     """确保最终产物是 faststart（契约 §10 C-02：``moov`` 在 ``mdat`` 之前）。
 
@@ -235,6 +283,11 @@ def _run_quality_gate(path: Path) -> dict | None:
 def compose(template: Template, ready_assets: list[Asset], db=None,
             add_subtitle: bool = True, beat_sync: bool = True) -> dict:
     """执行成片。返回 {ok, video_out_id?, path?, segments:[...], error?}"""
+    if db is None:
+        raise asset_index.AssetIndexError("PRODUCTION_DB_REQUIRED", "成片必须连接素材库核验当前身份、用途及镜头区间")
+    requested_ids = {a.id for a in ready_assets}
+    template, current_assets = prepare_compose(db, template.id)
+    ready_assets = production_assets(db, [a for a in current_assets if a.id in requested_ids])
     workdir: Path | None = None
     try:
         bonus_tags = _knowledge_bonus_tags(db)
@@ -259,22 +312,30 @@ def compose(template: Template, ready_assets: list[Asset], db=None,
                 suggestions.append(f"建议补拍「{tl['segment']}」段素材（缺该段，成片跳过了它）")
                 continue
             a = picks[0]
-            seg_dur = min(tl["duration"], a.duration - 0.5) if a.duration > 0.5 else tl["duration"]
+            shot = next(s for s in asset_index.list_shots(db, a.id)
+                        if s.status == asset_index.SHOT_READY)
+            shot_check = asset_index.check_shots_for_production(db, [shot.id])
+            if not shot_check.ok:
+                raise asset_index.AssetIndexError(shot_check.code, shot_check.message, shot_check.ui_action)
+            seg_dur = min(tl["duration"], (shot.end_ms - shot.start_ms) / 1000)
             if seg_dur < tl["duration"] - 0.01:
                 degraded.append({
                     "segment": tl["segment"],
                     "reason": f"素材可用时长不足：压缩至 {round(seg_dur, 1)}s（模板要求 {tl['duration']}s）",
                 })
                 suggestions.append(f"「{tl['segment']}」段素材时长不足，补拍更长素材可避免压缩")
-            start_ts = _detect_lead_start(a.file_path, bool(a.has_audio), a.duration or 0)
+            start_ts = shot.start_ms / 1000
             segments.append({"segment": tl["segment"], "asset_id": a.id,
-                             "file": a.file_path, "duration": round(seg_dur, 2),
+                             "shot_id": shot.id,
+                             "file": a.file_path, "duration": round(seg_dur, 3),
                              "has_audio": bool(a.has_audio), "start_ts": start_ts,
                              "content": tl["content"]})
             chosen.append(a)
 
         if not segments:
             return {"ok": False, "error": "无可用素材（需就绪素材）"}
+
+        validate_segments_for_production(db, segments)
 
         degrade_report = {
             "total_segments": len(timeline),
@@ -382,39 +443,38 @@ def compose(template: Template, ready_assets: list[Asset], db=None,
         #      **不自动标记可发布**」。这份报告是给人工复核与发布门控看的证据。
         quality_report = _run_quality_gate(final_path)
 
+        # 长渲染期间可能改了权利、身份或镜头状态，落库前再核验一次。
+        prepare_compose(db, template.id)
+        validate_segments_for_production(db, segments)
+
         vo = VideoOut(
             template_id=template.id,
             asset_ids=[s["asset_id"] for s in segments],
             file_path=str(final_path), status="待微调",
-            segments=[{k: s[k] for k in ("segment", "asset_id", "file", "duration", "content", "start_ts")}
+            segments=[{k: s[k] for k in ("segment", "asset_id", "shot_id", "file", "duration", "content", "start_ts")}
                       for s in segments],
             subtitles=all_subs,  # 转写字幕（全局时间轴），供剪映草稿生成字幕轨
             degrade_report=degrade_report,  # PRD C3 成片报告：缺段/降级/补拍建议
             quality_report=quality_report,  # P6：机械必检报告（不自动改 status）
         )
-        if db is not None:
-            db.add(vo)
-            db.commit()
-            db.refresh(vo)
+        db.add(vo)
+        db.commit()
+        db.refresh(vo)
 
-        # 清理中转码临时目录（中间 seg_*.mp4 无保留价值，最终成片在 outs/{out_id}.mp4）
-        if workdir is not None and workdir.exists():
-            shutil.rmtree(workdir, ignore_errors=True)
-
-        return {"ok": True, "video_out_id": vo.id if db is not None else None,
+        return {"ok": True, "video_out_id": vo.id,
                 "path": str(final_path), "duration": round(sum(s["duration"] for s in segments), 1),
                 "segments": segments, "degrade_report": degrade_report}
-    except Exception as e:
-        logger.exception("compose 失败 | %s", str(e)[:200])
+    finally:
+        # 成败均清理中转码目录，失败原因直接交给任务边界记录。
         if workdir is not None and workdir.exists():
             shutil.rmtree(workdir, ignore_errors=True)
-        return {"ok": False, "error": str(e)[:300]}
 
 
 def list_outs(db) -> list[dict]:
     return [{
         "id": v.id, "template_id": v.template_id, "asset_ids": v.asset_ids,
         "file_path": v.file_path, "status": v.status, "metrics": v.metrics,
+        "plan_id": v.plan_id, "draft_path": v.draft_path,
         "degrade_report": v.degrade_report,
         "segments": v.segments,  # nit4：返回段落供前端展示真实段名
         # P6：两份质量报告**分开返回**（机械必检 / 人工复核），

@@ -95,6 +95,7 @@ def _review(decision: str = "APPROVED", **kw) -> dict:
     checks = dict(kw.pop("checks", _ALL_TRUE))
     return qg.build_review(checks=checks, decision=decision, reason=kw.pop("reason", "看过了"),
                            reviewer=kw.pop("reviewer", "张三"),
+                           file_hash=kw.pop("file_hash", None),
                            rejections=kw.pop("rejections", [])).as_dict()
 
 
@@ -111,7 +112,7 @@ def _render(db, path: str, *, quality=None, review=None, plan_id=None) -> VideoO
 def _publishable(db, tmp_path, name="out.mp4", payload=b"v1") -> VideoOut:
     """一条"审核齐全、文件与报告一致"的可发布成片。"""
     path = _file(tmp_path, name, payload)
-    vo = _render(db, path, quality=_reports(path), review=_review())
+    vo = _render(db, path, quality=_reports(path), review=_review(file_hash=qg.file_hash_of(path)))
     return vo
 
 
@@ -609,7 +610,7 @@ def test_reingest_then_publish_requires_a_fresh_review(db_session, tmp_path):
 
     # 重审之后才能发 —— 且绑定的是**新文件**的 hash
     new.quality_report = _reports(new.file_path)
-    new.review_report = _review()
+    new.review_report = _review(file_hash=qg.file_hash_of(new.file_path))
     db_session.commit()
     ok = pub.create_publication(db_session, new, platform="抖音", account_id="a",
                                 platform_video_id="v-1")

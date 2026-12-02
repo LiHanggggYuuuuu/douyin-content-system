@@ -609,6 +609,8 @@ def test_render_proceeds_and_reports_fresh_when_nothing_changed(db, tmp_path):
 
     _, variant = _seed(db)
     brief = _brief(db, variant)
+    cb.approve_brief(db, brief=brief, approved_by="freshness-test-reviewer")
+    db.commit()
     for name in ("h.mp4", "c.mp4"):
         p = tmp_path / name
         _make_real_video(p, seconds=9.0)

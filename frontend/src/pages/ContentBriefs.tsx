@@ -27,6 +27,8 @@ import {
 import type { BriefOpening, BriefShot, BriefView, ContentBrief, ShootState } from "../briefsApi";
 import { listProducts, listVariants } from "../productsApi";
 import type { ProductBrief, VariantBrief } from "../productsApi";
+import { listTemplateFamilies } from "../multimodalApi";
+import type { TemplateFamily } from "../multimodalApi";
 
 const STATUS_ORDER: string[] = ["PREP", "DRAFT", "READY", "APPROVED", "SUPERSEDED"];
 
@@ -144,6 +146,9 @@ export default function ContentBriefs() {
   const [productId, setProductId] = useState("");
   const [variantId, setVariantId] = useState("");
   const [objective, setObjective] = useState("");
+  const [templateFamilies, setTemplateFamilies] = useState<TemplateFamily[]>([]);
+  const [templateVersion, setTemplateVersion] = useState("");
+  const [templatesLoaded, setTemplatesLoaded] = useState(false);
 
   const detailRef = useRef<HTMLDivElement>(null);
 
@@ -180,6 +185,18 @@ export default function ContentBriefs() {
       .then((r) => setProducts(r.items))
       .catch(() => setProducts([]));
   }, [showCreate, products.length]);
+
+  useEffect(() => {
+    if (!showCreate) return;
+    let active = true;
+    setTemplatesLoaded(false);
+    listTemplateFamilies().then(r => {
+      if (active) { setTemplateFamilies(r.items); setTemplatesLoaded(true); }
+    }).catch(e => {
+      if (active) setToast({ msg: `模板加载失败: ${(e as Error).message}`, kind: "err" });
+    });
+    return () => { active = false; };
+  }, [showCreate]);
 
   useEffect(() => {
     if (!productId) { setVariants([]); setVariantId(""); return; }
@@ -247,6 +264,11 @@ export default function ContentBriefs() {
   };
 
   const onCreate = async () => {
+    if (templateVersion && !templateFamilies.some(f => f.versions.some(v =>
+      v.id === templateVersion && ["ACTIVE", "TRIAL"].includes(v.status)))) {
+      setToast({ msg: "所选模板已不可用，请重新选择", kind: "err" });
+      return;
+    }
     if (!variantId) {
       setToast({ msg: "先选商品与规格 —— 任务书是围着某个规格的事实生成的", kind: "err" });
       return;
@@ -255,6 +277,7 @@ export default function ContentBriefs() {
     try {
       const r = await createBrief({
         variants: [variantId],
+        template_version: templateVersion ? templateVersion : null,
         objective: objective.trim() || null,
         created_by: actor.trim() || null,
       });
@@ -400,6 +423,12 @@ export default function ContentBriefs() {
             </select>
             <input type="text" placeholder="目标人群/情境（可空，会写进正文）" value={objective}
               onChange={(e) => setObjective(e.target.value)} style={{ width: 280 }} />
+            <select aria-label="模板版本" value={templateVersion} onChange={e => setTemplateVersion(e.target.value)}
+              disabled={!templatesLoaded || busy} style={{ minHeight: 44, fontSize: 16, maxWidth: "100%" }}>
+              <option value="">不使用模板，采用默认骨架</option>
+              {templateFamilies.flatMap(f => f.versions.filter(v => ["ACTIVE", "TRIAL"].includes(v.status)).map(v =>
+                <option key={v.id} value={v.id}>{f.name} · v{v.version} · {v.status}</option>))}
+            </select>
             <button className="btn primary" onClick={onCreate} disabled={busy || !variantId}>生成</button>
           </div>
           {products.length === 0 && (

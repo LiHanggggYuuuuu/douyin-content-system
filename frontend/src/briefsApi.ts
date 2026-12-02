@@ -135,6 +135,7 @@ export interface FactGap {
 
 export interface BriefBody {
   schema_version?: string;
+  segments_source?: string;
   audience?: { who?: string; situation?: string };
   main_claim?: { id?: string; text?: string; fact_refs?: string[]; variant_id?: string };
   openings?: BriefOpening[];

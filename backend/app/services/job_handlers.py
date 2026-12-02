@@ -30,6 +30,7 @@ from typing import Any
 
 from .job_worker import Handler, JobContext, JobFailure
 from .multimodal import pipeline, source
+from .discovery.jobs import DISCOVERY_STAGE, handle_discovery
 
 logger = logging.getLogger(__name__)
 
@@ -206,7 +207,8 @@ def build_handlers() -> dict[str, Handler]:
     """作业类型 → handler。**新增作业类型必须在这里登记**，否则会被判
     `SCHEMA_MISMATCH` 进 `WAITING_INPUT`（这是刻意的：宁可要一次人工确认，
     也不要一个"没人会执行"的类型在队列里排队到天荒地老）。"""
-    return {BREAKDOWN_STAGE: handle_breakdown, ANALYSIS_STAGE: handle_analysis}
+    return {BREAKDOWN_STAGE: handle_breakdown, ANALYSIS_STAGE: handle_analysis,
+            DISCOVERY_STAGE: handle_discovery}
 
 
 def registered_types() -> list[str]:
@@ -216,9 +218,11 @@ def registered_types() -> list[str]:
 __all__ = [
     "ANALYSIS_STAGE",
     "BREAKDOWN_STAGE",
+    "DISCOVERY_STAGE",
     "WorkerLost",
     "build_handlers",
     "handle_analysis",
     "handle_breakdown",
+    "handle_discovery",
     "registered_types",
 ]

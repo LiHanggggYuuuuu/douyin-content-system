@@ -204,7 +204,7 @@ export default function App() {
           ) : page === "viral" ? (
             <ViralCenter />
           ) : page === "editing" ? (
-            <EditingCenter />
+            <EditingCenter onOpenBriefs={() => setPage("briefs")} />
           ) : page === "review" ? (
             <RenderReview />
           ) : page === "jobs" ? (

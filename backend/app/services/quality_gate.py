@@ -346,6 +346,7 @@ class ReviewReport:
     reviewer: str
     unreviewed: tuple[str, ...] = ()
     rejections: tuple[ReviewRejection, ...] = ()
+    file_hash: str | None = None
 
     @property
     def approved(self) -> bool:
@@ -365,6 +366,7 @@ class ReviewReport:
     def as_dict(self) -> dict[str, Any]:
         return {"decision": self.decision, "checks": dict(self.checks),
                 "reason": self.reason, "reviewer": self.reviewer,
+                "file_hash": self.file_hash,
                 "unreviewed": list(self.unreviewed),
                 "approved": self.approved,
                 "failed_items": list(self.failed_items),
@@ -377,7 +379,7 @@ class ReviewReport:
         """从库里存回来的 ``video_outs.review_report`` 重建；``None`` / 空 ⇒ ``None``。
 
         ⚠️ 只读**决定类**字段（``decision`` / ``checks`` / ``reason`` / ``reviewer`` /
-        ``rejections``）。``as_dict`` 里那几个（``approved`` / ``failed_items`` /
+        ``rejections`` / ``file_hash``）。``as_dict`` 里那几个（``approved`` / ``failed_items`` /
         ``labels`` / ``sources`` / 每条 ``rejection`` 的 ``label``、``targets``）
         是**算出来的**，重建时不读 —— 读了就等于拿旧结论顶替本次判定，
         正是 ``publishable_from_stored`` 注释里说的"复核白做"。
@@ -392,6 +394,7 @@ class ReviewReport:
             unreviewed=tuple(payload.get("unreviewed") or ()),
             rejections=tuple(ReviewRejection.from_dict(r)
                              for r in (payload.get("rejections") or ())),
+            file_hash=payload.get("file_hash"),
         )
 
 
@@ -424,7 +427,7 @@ class QualityVerdict:
         1. 机械必检没有 FAILED；
         2. 机械必检**全判过**（没有 ``NOT_EVALUATED``）—— "没判过"不算"没问题"；
         3. 业务必检不为 FAILED，且同样全判过；
-        4. 人工复核已做，且决定为 ``APPROVED``。
+        4. 人工复核已做，决定为 ``APPROVED``，且绑定同一文件 hash。
         """
         if self.code is not None:
             return False
@@ -438,7 +441,7 @@ class QualityVerdict:
         review = self.review
         if review is None or not review.approved:
             return False
-        return True
+        return bool(review.file_hash) and review.file_hash == self.technical.file_hash
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -980,6 +983,7 @@ def _coerce_rejection(raw: Any) -> ReviewRejection:
 
 def build_review(*, checks: dict[str, bool], decision: str, reason: str = "",
                  reviewer: str = "",
+                 file_hash: str | None = None,
                  rejections: Sequence[ReviewRejection | dict] = ()) -> ReviewReport:
     """构造人工复核记录。**不合格的"批准"在这里就被拒收。**
 
@@ -1044,7 +1048,7 @@ def build_review(*, checks: dict[str, bool], decision: str, reason: str = "",
 
     return ReviewReport(decision=decision, checks=normalized,
                         reason=(reason or "").strip(), reviewer=reviewer.strip(),
-                        unreviewed=unreviewed, rejections=rejects)
+                        unreviewed=unreviewed, rejections=rejects, file_hash=file_hash)
 
 
 # ------------------------------------------------------------------ 汇总
@@ -1117,7 +1121,8 @@ def publishable_from_stored(stored: dict | None, review: ReviewReport | None) ->
     tech_ok = not tech_failed
     biz_ok = bool(biz) and not biz_failed
     fully = not tech_unjudged and bool(biz) and not biz_unjudged
-    approved = review is not None and review.approved
+    approved = (review is not None and review.approved
+                and bool(review.file_hash) and review.file_hash == tech.get("file_hash"))
 
     reasons: list[str] = []
     reasons += [f"机械必检未通过：{CHECK_LABELS.get(k, k)}" for k in tech_failed]
@@ -1128,6 +1133,8 @@ def publishable_from_stored(stored: dict | None, review: ReviewReport | None) ->
         reasons.append("尚未人工复核")
     elif not review.approved:
         reasons.append(f"人工复核决定：{review.decision}")
+    elif not approved:
+        reasons.append("人工复核未绑定本次质检文件，请重新复核")
 
     code = None
     if tech_failed:

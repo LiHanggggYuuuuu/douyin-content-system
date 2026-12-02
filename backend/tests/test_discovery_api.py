@@ -500,13 +500,8 @@ def test_missing_candidate_is_404_not_400(client):
 # ============================================================ 命名空间守卫
 
 
-def test_discovery_namespace_write_endpoints_are_only_feedback_and_channels():
-    """``/api/v1/discovery`` 的写入口只有两个，且都**不碰源**。
-
-    加这道守卫是因为这个命名空间里迟早会有人想顺手塞一个"跑一轮发现"或
-    "改评分权重"的接口 —— 前者是分钟级重活（必须由任务驱动），后者违反
-    P3.2"不立即训练黑箱评分"。两者都不该出现在这里。
-    """
+def test_discovery_namespace_writes_only_feedback_channels_and_round_jobs():
+    """写入口限于人工维护和异步轮次提交，不提供改评分权重等旁路。"""
     spec = app.openapi()
     write_methods = {"post", "put", "patch", "delete"}
     writes: list[str] = []
@@ -518,6 +513,7 @@ def test_discovery_namespace_write_endpoints_are_only_feedback_and_channels():
     assert writes == [
         "/api/v1/discovery/channels",
         "/api/v1/discovery/candidates/{candidate_id}/feedback",
+        "/api/v1/discovery/rounds",
     ], writes
 
 

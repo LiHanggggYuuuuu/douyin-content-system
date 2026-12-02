@@ -2,10 +2,8 @@
 
 刻意的边界
 ----------
-1. **本路由不发起发现**。一轮真实发现要开有头浏览器、要人在窗口里做人机验证，
-   耗时以分钟计；把它做成一个 HTTP 请求，请求超时后只会留下一轮"半跑完"的
-   状态，而调用方拿不到任何可用信息。发现由任务驱动（任务中心），
-   本路由只**读候选池**、**写人工反馈**、**维护来源清单**。
+1. **发现异步执行**。POST /rounds 只提交持久作业并返回 job_id，真实浏览器采集
+   由任务中心执行，状态、取消与人工介入沿用作业接口。
 2. **"自动发现可用"不是配置开关**。它由 ``reporting.health_report`` 依
    「真实（非夹具）样本证据 + 能力实测」计算，夹具跑通一律不算（T10 关卡原文）。
    HTTP 200 只表示这次查询完成；是否可用看 ``auto_discovery_available`` 字段。
@@ -25,6 +23,8 @@ from pydantic import BaseModel, Field
 
 from ..database import SessionLocal
 from ..services.discovery import reporting, store
+from ..services.discovery.jobs import DISCOVERY_STAGE, DiscoveryRoundIn
+from ..services.job_store import JobStore
 
 logger = logging.getLogger(__name__)
 
@@ -224,6 +224,14 @@ def add_feedback(candidate_id: str, body: FeedbackIn) -> dict[str, Any]:
 
 
 # ------------------------------------------------------------------ 轮次
+
+
+@router.post("/rounds", status_code=202)
+def start_round(body: DiscoveryRoundIn) -> dict[str, Any]:
+    """提交一轮新发现；重复发现应留下独立轮次与命中记录。"""
+    job_id = JobStore(SessionLocal).create(DISCOVERY_STAGE, body.model_dump())
+    return {"ok": True, "job_id": job_id, "status": "QUEUED",
+            "note": "发现已排队；如需登录或人机验证，请在浏览器完成后从任务中心重新提交"}
 
 
 @router.get("/rounds")

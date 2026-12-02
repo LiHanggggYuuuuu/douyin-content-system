@@ -6,13 +6,9 @@ from sqlalchemy.orm import Session
 from .. import config
 from ..database import get_db, SessionLocal
 from ..models import Asset, Template, VideoOut
-from ..services import beat, bgm, copywriting, draft_builder, editing, subtitle, task_queue
+from ..services import asset_index, beat, bgm, copywriting, draft_builder, editing, subtitle, task_queue
 
 router = APIRouter(prefix="/api/editing", tags=["editing"])
-
-# 合规（PRD 8 风险表）：单模板成片数上限，防止批量产出同质内容触发平台重复判定
-MAX_VIDEOS_PER_TEMPLATE = 20
-
 
 class ComposePayload(BaseModel):
     template_id: int
@@ -24,8 +20,7 @@ def _do_compose(progress_cb, template_id: int, add_subtitle: bool, beat_sync: bo
     """后台线程执行成片合成（独立 DB session）。"""
     db = SessionLocal()
     try:
-        t = db.get(Template, template_id)
-        ready = db.query(Asset).filter(Asset.status == "ready").all()
+        t, ready = editing.prepare_compose(db, template_id)
         progress_cb(10, "选材中")
         result = editing.compose(t, ready, db=db, add_subtitle=add_subtitle,
                                  beat_sync=beat_sync)
@@ -36,12 +31,20 @@ def _do_compose(progress_cb, template_id: int, add_subtitle: bool, beat_sync: bo
         db.close()
 
 
+def validate_compose_input(db: Session, template_id: int) -> None:
+    """首次提交与失败重试的共同 HTTP 门控，执行时仍会重验。"""
+    try:
+        editing.prepare_compose(db, template_id)
+    except asset_index.AssetIndexError as exc:
+        raise HTTPException(404 if exc.code == "TEMPLATE_NOT_FOUND" else 400, exc.message) from exc
+
+
 @router.post("/compose")
 def compose(payload: ComposePayload, db: Session = Depends(get_db)):
     """按模板合成成片（异步）：提交后台任务，前端轮询 /api/tasks/{id}。
 
     状态门控：定型/实验可成片（PRD E5：实验=低置信参与）；候选/淘汰不可。
-    合规：单模板成片数超过上限（MAX_VIDEOS_PER_TEMPLATE）时拒绝（PRD 8 防批量同质）。
+    合规：单模板成片数达到服务层上限时拒绝（PRD 8 防批量同质）。
     """
     # S5：写接口内触发模板时间衰减淘汰（候选 >30 天 → 淘汰），保证高频路径也会运行
     try:
@@ -49,20 +52,7 @@ def compose(payload: ComposePayload, db: Session = Depends(get_db)):
         _expire_stale_templates(db)
     except Exception:
         pass  # 淘汰逻辑失败不阻塞成片
-    t = db.get(Template, payload.template_id)
-    if not t:
-        raise HTTPException(404, "模板不存在")
-    if t.status not in ("定型", "实验"):
-        raise HTTPException(400, "仅「定型/实验」模板可成片（当前: %s，候选/淘汰需先人工确认）" % t.status)
-    # PRD 8 合规红线：单模板重复率设上限
-    made = db.query(VideoOut).filter(VideoOut.template_id == t.id,
-                                     VideoOut.status.in_(["待微调", "已发布"])).count()
-    if made >= MAX_VIDEOS_PER_TEMPLATE:
-        raise HTTPException(400, f"该模板已成片 {made} 条，超过单模板上限 {MAX_VIDEOS_PER_TEMPLATE}，"
-                                 f"请换模板或人工确认（防批量同质）")
-    ready = db.query(Asset).filter(Asset.status == "ready").all()
-    if not ready:
-        raise HTTPException(400, "没有就绪素材，先在素材库打标并确认为就绪")
+    validate_compose_input(db, payload.template_id)
     task_id = task_queue.submit("compose", _do_compose,
                                 payload.template_id, payload.add_subtitle, payload.beat_sync,
                                 retry_args={"template_id": payload.template_id,
@@ -131,7 +121,11 @@ def gen_draft(video_out_id: int, db: Session = Depends(get_db)):
         raise HTTPException(404, "成片不存在")
     if not v.segments:
         raise HTTPException(400, "成片缺少段落信息（需重新生成）")
-    segs = [s for s in v.segments if s.get("file")]
+    segs = v.segments
+    try:
+        editing.validate_segments_for_production(db, segs)
+    except asset_index.AssetIndexError as exc:
+        raise HTTPException(400, exc.message) from exc
     subs = v.subtitles or []
 
     # 模板声明的剪辑配方（转场/滤镜/入场动画/字幕动画/特效），bgm 单独匹配
@@ -147,6 +141,10 @@ def gen_draft(video_out_id: int, db: Session = Depends(get_db)):
     )
     if not r.get("ok"):
         raise HTTPException(422, r.get("error", "草稿生成失败"))
+    try:
+        editing.validate_segments_for_production(db, segs)
+    except asset_index.AssetIndexError as exc:
+        raise HTTPException(400, exc.message) from exc
     v.draft_path = r["draft_dir"]
     db.commit()
     return {"ok": True, "data": r}

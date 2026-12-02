@@ -38,11 +38,12 @@ def retry_task(task_id: int, db: Session = Depends(get_db)):
 
     # 延迟导入避免循环依赖（editing/viral 内部引用 task_queue）
     if t.task_type == "compose":
-        from ..api.editing import _do_compose
+        from ..api.editing import _do_compose, validate_compose_input
         args = (t.result or {}).get("retry") or {}
         template_id = args.get("template_id")
         if not template_id:  # S2/nit7：参数快照缺失时拒绝，避免 db.get(Template, None)
             raise HTTPException(422, "该任务的参数快照缺失，无法重试，请重新发起")
+        validate_compose_input(db, int(template_id))
         new_id = task_queue.submit(
             "compose", _do_compose,
             int(template_id), args.get("add_subtitle", True), args.get("beat_sync", True),

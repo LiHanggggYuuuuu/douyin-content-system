@@ -1,6 +1,12 @@
 # 抖音内容自动化生产系统 · 运行说明
 
-> PRD v3.0（六段闭环）· **六段全部打通**：①素材库(M0) + ②爆款解析(M1) + ③智能成片(M2) + ④⑤⑥数据回流归因知识(M3)
+> v0.1.1：修复发现任务接线、版本化模板到成片、素材生产检查、文件审核绑定、任务中断恢复及剪映草稿音频。软件流程已接通；真实抖音账号、云模型和剪映客户端仍需本机配置与实机验收。
+
+当前生产路径：自动发现与候选池 → 参考视频拆解与版本化模板 → 内容任务书（选择启用/试用模板，确认事实并批准）→ 智能成片（生成剪辑计划）→ 同一计划输出 MP4 / 剪映草稿 → 成片复核。
+
+历史成片可继续查看。未批准的任务书、不可用的模板、参考素材、未确认用途/身份或已排除镜头不能生成新成片。旧人工批准没有文件 hash 时，需要重新复核。剪映草稿不自动导出；模板没有段落骨架时会明确显示使用默认骨架。详细变更与验证边界见 [v0.1.1 发布说明](docs/releases/v0.1.1.md)。
+
+源码包不包含本机 `.env`、数据库、媒体、模型和 FFmpeg 可执行文件。首次安装需要安装后端依赖、在前端执行 `npm ci`，并通过 `FFMPEG_BIN` / `FFPROBE_BIN` 指定本机程序；字幕与节拍依赖在 `backend/requirements-optional.txt`。
 
 ## 一、技术栈
 
@@ -9,7 +15,7 @@
 | 后端 | Python FastAPI + SQLAlchemy | localhost:8000 |
 | 前端 | React 18 + Vite 5 + TypeScript | localhost:5173 |
 | 数据库 | SQLite（默认，开箱即用）| 设 `DATABASE_URL` 一键切 PostgreSQL |
-| 视频解析 | FFmpeg 9.0（项目自带 tools/）| A 层元数据 / 抽帧 / 封面 |
+| 视频解析 | FFmpeg（本机配置）| A 层元数据 / 抽帧 / 封面；源码包不含可执行文件 |
 | 人脸信号 | opencv 4.10 haar | B 层人脸检测（cascade 已内置） |
 | 视觉理解 | Qwen3-VL-Flash（DashScope API）| C 层镜头建议（PRD P0） |
 | 文本推理 | DeepSeek（API）| 聚合统计（M1 使用） |
@@ -29,8 +35,8 @@ cd frontend && npm run dev           # 前端 :5173
 
 ## 三、环境配置（首次必读）
 
-1. **数据库**：当前默认 PostgreSQL（连接串配在 `backend/.env` 的 `DATABASE_URL`，密码不写死在代码/文档）。未设 PG 时自动用 SQLite（数据在 `data/dcc.db`）
-2. **API Key**：已写入 `backend/.env`（勿提交 git，前端不可见）
+1. **数据库**：默认 SQLite（数据在 `data/dcc.db`）。使用 PostgreSQL 时，在本机 `backend/.env` 配置 `DATABASE_URL`，密码不写死在代码/文档。
+2. **API Key**：需要在本机 `backend/.env` 配置（该文件不随源码发布，勿提交 git，前端不可见）
    - `QWEN_API_KEY`（DashScope，C 层视觉建议）
    - `DEEPSEEK_API_KEY`（文本推理）
    - 删除 `.env` 中 key 后重启 → 系统自动降级为启发式建议（功能不中断）

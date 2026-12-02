@@ -22,6 +22,20 @@ STATUS_DONE = "成功"
 STATUS_FAILED = "失败"
 
 
+def recover_interrupted() -> int:
+    """启动时明确终结上个进程遗留任务；保留 retry 快照供人工重试。"""
+    with SessionLocal() as db:
+        count = (db.query(Task).filter(Task.status.in_([STATUS_QUEUED, STATUS_RUNNING]))
+                 .update({Task.status: STATUS_FAILED,
+                          Task.message: "执行中断，可手动重试",
+                          Task.error: "服务重启导致旧任务中断；未自动重跑，请确认后手动重试"},
+                         synchronize_session=False))
+        db.commit()
+    if count:
+        logger.warning("旧任务中断恢复 | 已标记失败=%s", count)
+    return count
+
+
 def submit(task_type: str, fn, *args, retry_args: dict | None = None, **kwargs) -> int:
     """提交任务到后台线程，立即返回 task_id。
 

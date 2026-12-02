@@ -25,12 +25,16 @@ import {
   getDiscoveryHealth,
   listCandidates,
   listRounds,
+  startDiscoveryRound,
   type Candidate,
   type CandidateDetail,
   type DiscoveryRound,
   type HealthReport,
   type PoolStats,
 } from "../discoveryApi";
+import {
+  JOB_ACTIVE_STATUSES, JOB_STATUS_LABEL, cancelJob, getJob, listJobs, type JobDetail,
+} from "../jobsApi";
 
 /** 未知一律显示「—」；0 是有意义的数字，不能让位给它。 */
 function num(value: number | null | undefined): string {
@@ -90,6 +94,15 @@ export default function DiscoveryPool() {
   const [fbPerson, setFbPerson] = useState("");
   const [fbReason, setFbReason] = useState("");
   const [fbBusy, setFbBusy] = useState(false);
+  const [querySeeds, setQuerySeeds] = useState("");
+  const [maxQueries, setMaxQueries] = useState(10);
+  const [perQueryLimit, setPerQueryLimit] = useState(30);
+  const [discoveryJob, setDiscoveryJob] = useState<JobDetail | null>(null);
+  const [discoveryJobId, setDiscoveryJobId] = useState<string | null>(null);
+  const [discoveryBusy, setDiscoveryBusy] = useState(false);
+  const [discoveryErr, setDiscoveryErr] = useState<string | null>(null);
+  const discoveryActive = discoveryJobId !== null &&
+    (!discoveryJob || JOB_ACTIVE_STATUSES.includes(discoveryJob.status));
 
   const loadTop = useCallback(async () => {
     // 健康报告与轮次清单**互不依赖**，必须分开兜错。
@@ -149,6 +162,78 @@ export default function DiscoveryPool() {
   useEffect(() => {
     void loadList();
   }, [loadList]);
+
+  useEffect(() => {
+    let disposed = false;
+    void listJobs({ limit: 200 }).then((result) => {
+      if (disposed) return;
+      const latest = result.items.find((job) => job.type === "discovery");
+      if (latest) setDiscoveryJobId((current) => current ?? latest.id);
+    }).catch((e) => {
+      if (!disposed) setDiscoveryErr(e instanceof Error ? e.message : String(e));
+    });
+    return () => { disposed = true; };
+  }, []);
+
+  useEffect(() => {
+    if (!discoveryJobId) return;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      try {
+        const job = await getJob(discoveryJobId);
+        if (disposed) return;
+        setDiscoveryJob(job);
+        setDiscoveryErr(null);
+        if (!JOB_ACTIVE_STATUSES.includes(job.status)) {
+          void loadTop();
+          void loadList();
+          return;
+        }
+      } catch (e) {
+        if (disposed) return;
+        setDiscoveryErr(e instanceof Error ? e.message : String(e));
+      }
+      timer = setTimeout(() => void poll(), 1500);
+    };
+    void poll();
+    return () => { disposed = true; clearTimeout(timer); };
+  }, [discoveryJobId, loadTop, loadList]);
+
+  const submitDiscovery = async () => {
+    const seeds = querySeeds.split(/[,，\n]/).map((value) => value.trim()).filter(Boolean);
+    if (!seeds.length) {
+      setDiscoveryErr("请输入至少一个商品或品类关键词");
+      return;
+    }
+    setDiscoveryBusy(true);
+    setDiscoveryErr(null);
+    try {
+      const submitted = await startDiscoveryRound({
+        product_names: seeds, max_queries: maxQueries, per_query_limit: perQueryLimit,
+      });
+      setDiscoveryJob(null);
+      setDiscoveryJobId(submitted.job_id);
+    } catch (e) {
+      setDiscoveryErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDiscoveryBusy(false);
+    }
+  };
+
+  const cancelDiscovery = async () => {
+    if (!discoveryJobId) return;
+    setDiscoveryBusy(true);
+    try {
+      await cancelJob(discoveryJobId);
+      setDiscoveryJob(await getJob(discoveryJobId));
+      setDiscoveryErr(null);
+    } catch (e) {
+      setDiscoveryErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDiscoveryBusy(false);
+    }
+  };
 
   const openDetail = async (id: string) => {
     setDetailBusy(true);
@@ -220,7 +305,7 @@ export default function DiscoveryPool() {
   return (
     <div className="page-stack">
       <div className="toolbar">
-        <strong style={{ fontSize: 16 }}>🔍 自动发现与候选池</strong>
+        <strong style={{ fontSize: 16 }}>自动发现与候选池</strong>
         <button
           className="btn"
           onClick={() => {
@@ -235,8 +320,64 @@ export default function DiscoveryPool() {
           刷新
         </button>
         <span className="tip" style={{ fontSize: 12, color: "var(--text-dim)" }}>
-          一轮真实发现要开浏览器并做人机验证，耗时以分钟计 —— 它由任务驱动，本页只读结果
+          发现由任务中心执行，浏览器遇到登录或人机验证时会等待人工处理
         </span>
+      </div>
+
+      <div className="card discovery-launch">
+        <style>{`
+          .discovery-launch { animation: discovery-appear 180ms ease-out; }
+          .discovery-launch form { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
+          .discovery-launch label { display: flex; flex-direction: column; gap: 4px; }
+          .discovery-launch input { min-height: 44px; font-size: 16px; max-width: 100%; }
+          .discovery-launch button { min-height: 44px; min-width: 44px; transition: transform 150ms ease, opacity 150ms ease; }
+          .discovery-launch button:hover { transform: scale(1.02); }
+          .discovery-launch button:active { transform: scale(.98); }
+          .discovery-launch [role="status"] { animation: discovery-appear 180ms ease-out; overflow-wrap: anywhere; }
+          @keyframes discovery-appear { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+          @media (prefers-reduced-motion: reduce) {
+            .discovery-launch, .discovery-launch [role="status"] { animation: none; }
+            .discovery-launch button { transition: none; transform: none; }
+            .discovery-launch button:hover, .discovery-launch button:active { transform: none; }
+          }
+        `}</style>
+        <div className="section-title" style={{ marginTop: 0 }}>发起一轮发现</div>
+        <form onSubmit={(event) => { event.preventDefault(); void submitDiscovery(); }}>
+          <label style={{ flex: "1 1 260px" }}>
+            商品或品类关键词
+            <input required aria-label="商品或品类关键词" placeholder="多个关键词用逗号分隔" value={querySeeds}
+              onChange={(event) => setQuerySeeds(event.target.value)} />
+          </label>
+          <label>
+            本轮请求上限
+            <input type="number" min={1} max={10} required value={maxQueries} style={{ width: 130 }}
+              onChange={(event) => setMaxQueries(event.target.valueAsNumber)} />
+          </label>
+          <label>
+            每查询候选上限
+            <input type="number" min={1} max={30} required value={perQueryLimit} style={{ width: 130 }}
+              onChange={(event) => setPerQueryLimit(event.target.valueAsNumber)} />
+          </label>
+          <button type="submit" className="btn primary" disabled={discoveryBusy || discoveryActive}>
+            {discoveryBusy ? "提交中" : "发起发现"}
+          </button>
+        </form>
+        <div className="row-sub">沿用已启用的搜索和对标账号来源。浏览器会保留打开状态，登录或验证完成后可从任务中心继续。</div>
+        {discoveryErr && <div role="alert" style={{ color: "var(--bad)", marginTop: 8 }}>{discoveryErr}</div>}
+        {discoveryJobId && (
+          <div role="status" aria-live="polite" style={{ marginTop: 12 }}>
+            <span className="badge">{discoveryJob ? label(JOB_STATUS_LABEL, discoveryJob.status) : "读取作业状态"}</span>
+            <span className="row-sub"> 作业 {discoveryJobId}</span>
+            {discoveryJob?.error_message && <div style={{ color: "var(--bad)" }}>{discoveryJob.error_message}</div>}
+            {discoveryJob?.ui_action && <div className="row-sub">下一步：{discoveryJob.ui_action}</div>}
+            {discoveryJob?.status === "SUCCEEDED" && <div className="row-sub">本轮已完成，候选池与历史轮次已刷新</div>}
+            {discoveryJob?.available_actions.includes("cancel") && (
+              <button type="button" className="btn" style={{ marginTop: 8 }} disabled={discoveryBusy}
+                onClick={() => void cancelDiscovery()}>取消本轮发现</button>
+            )}
+            {discoveryJob?.cancel_requested && <div className="row-sub">已请求取消，当前浏览器批次结束后停止</div>}
+          </div>
+        )}
       </div>
 
       {healthState === "failed" && (

@@ -133,6 +133,7 @@ def _plan_on_nasty_paths(db, tmp_path, *, names=NASTY_NAMES) -> tuple[EditPlan, 
         db.commit()
 
     brief = cb.generate_brief(db, variants=[variant.id])["brief"]
+    cb.approve_brief(db, brief=brief, approved_by="special-path-reviewer")
     db.commit()
     plan, _ = edit_plan.create_plan(db, brief=brief,
                                     render=dict(FAST_RENDER))

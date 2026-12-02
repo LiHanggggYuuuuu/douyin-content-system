@@ -20,7 +20,7 @@
 
 2. ``POST /renders/{id}/quality`` —— **清单外的写动作**，按 P5 批 5/6 的同一纪律
    逐条论证它不是"隐式业务动作"：
-   - ① 它只回写**这条资源自己的报告字段**（``quality_report``），不是业务状态：
+   - ① 它只回写**这条资源自己的报告字段**（``quality_report``，文件变化时失效旧人工批准），不是业务状态：
      不改 ``status``、不加作业、不动生产门控、不发布、不改任何别的对象的字段；
    - ② 与**已列出**的 ``POST /renders/{id}/review`` 同源同族：review 是人对
      同一份报告的确认，check 是机器重新产出这份报告，二者作用于同一组字段；
@@ -152,6 +152,11 @@ def run_quality(video_out_id: int, payload: QualityRun | None = None,
     spec = _spec_of(payload or QualityRun())
     verdict = qg.gate_file(vo.file_path, spec, db=db)
     vo.quality_report = verdict.as_dict()
+    review = qg.ReviewReport.from_stored(vo.review_report)
+    if (review is not None and review.approved
+            and (not verdict.technical.file_hash
+                 or review.file_hash != verdict.technical.file_hash)):
+        vo.review_report = None
     db.commit()
     db.refresh(vo)
     return {"ok": True, "data": _quality_payload(db, vo)}
@@ -264,6 +269,15 @@ def submit_review(video_out_id: int, payload: ReviewSubmit,
 
     # 形状过了再看指向落在哪：不属于本计划的退回拒收（不入库）
     scope = _check_rejections_within_plan(db, vo, payload.rejections)
+
+    if review.approved:
+        current_hash = qg.file_hash_of(vo.file_path) if vo.file_path else None
+        if current_hash is None:
+            raise HTTPException(409, "MEDIA_MISSING: 成片文件不可读，无法签署人工批准")
+        quality_hash = ((vo.quality_report or {}).get("technical") or {}).get("file_hash")
+        if quality_hash is not None and current_hash != quality_hash:
+            raise HTTPException(409, "STALE_RENDER: 当前文件未经过本次质检，请先重新质检再复核")
+        review = replace(review, file_hash=current_hash)
 
     vo.review_report = review.as_dict()
     db.commit()

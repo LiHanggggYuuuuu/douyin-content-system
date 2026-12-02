@@ -168,16 +168,17 @@ def build_draft(segments: list[dict], draft_name: str,
             dur_us = int(round(float(seg["duration"]) * SEC))
             material = VideoMaterial(file)
             script.add_material(material)
+            volume = 0.0 if seg.get("audio_mode") == "mute" else 1.0
             # 精华段裁剪（R4-1）：跳过开头黑屏/静音段，与 mp4 预览一致
             start_ts = float(seg.get("start_ts", 0) or 0)
             if start_ts > 0:
                 start_us = int(round(start_ts * SEC))
                 src_dur = min(dur_us, max(0, material.duration - start_us))
                 vseg = (VideoSegment(material, Timerange(cursor, dur_us),
-                                     source_timerange=Timerange(start_us, src_dur))
-                        if src_dur > 0 else VideoSegment(material, Timerange(cursor, dur_us)))
+                                     source_timerange=Timerange(start_us, src_dur), volume=volume)
+                        if src_dur > 0 else VideoSegment(material, Timerange(cursor, dur_us), volume=volume))
             else:
-                vseg = VideoSegment(material, Timerange(cursor, dur_us))
+                vseg = VideoSegment(material, Timerange(cursor, dur_us), volume=volume)
             # 段间转场（除最后一段）
             if i < n_seg - 1 and transition is not None:
                 vseg.add_transition(transition)

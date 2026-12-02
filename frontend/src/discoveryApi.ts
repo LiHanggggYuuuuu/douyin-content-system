@@ -352,6 +352,18 @@ export function getRound(id: string): Promise<DiscoveryRound> {
   return http<DiscoveryRound>(`/api/v1/discovery/rounds/${encodeURIComponent(id)}`);
 }
 
+export function startDiscoveryRound(body: {
+  product_names: string[];
+  max_queries: number;
+  per_query_limit: number;
+}): Promise<{ ok: boolean; job_id: string; status: string; note: string }> {
+  return http("/api/v1/discovery/rounds", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
 // ---------------------------------------------------------------- 人话对照表
 //
 // 新增枚举值时**必须**在这里同步补，否则界面会直接显示英文码 ——

@@ -65,7 +65,9 @@ def clean_tables():
 
     def wipe() -> None:
         with engine.begin() as conn:
-            for t in ("video_outs", "edit_plans", "asset_shots", "assets"):
+            for t in ("video_outs", "edit_plans", "content_brief_shot_states", "content_briefs",
+                      "template_versions", "template_families", "asset_shots", "asset_products", "assets",
+                      "product_fact_versions", "product_variants", "content_products"):
                 conn.exec_driver_sql(f'DELETE FROM "{t}"')
 
     wipe()
@@ -126,8 +128,9 @@ def _asset(db, path: Path, *, duration_s: float, has_audio: bool = True,
 
 
 def _shot(db, asset, *, start=0, end=3000, transcripts=()) -> AssetShot:
+    variants = [row.variant_id for row in db.query(AssetProduct).filter_by(asset_id=asset.id).all()]
     s = AssetShot(id=str(uuid.uuid4()), asset_id=asset.id, start_ms=start, end_ms=end,
-                  source_duration_ms=max(end, 3000), variant_ids=[], tags=[],
+                  source_duration_ms=max(end, 3000), variant_ids=variants, tags=[],
                   quality=None, transcript_refs=list(transcripts),
                   status="READY", version=1)
     db.add(s)
@@ -140,13 +143,30 @@ def _seg(section_id, *, shot, asset, in_ms, out_ms, tin, audio="original",
     return {"section_id": section_id, "label": section_id, "role": role,
             "shot_id": shot.id, "asset_id": asset.id,
             "source_in_ms": in_ms, "source_out_ms": out_ms, "timeline_in_ms": tin,
-            "variant_ids": [], "audio_mode": audio, "claim_ids": [],
+            "variant_ids": list(shot.variant_ids), "audio_mode": audio, "claim_ids": [],
             "match_reasons": [], "required": required}
 
 
 def _plan(db, *, segments, bgm_asset_id=None, render=None, status="NEEDS_REVIEW") -> EditPlan:
+    import hashlib
+    import json
+    from app.models import ContentBrief
+    from app.services.content_brief import approve_brief
+
+    brief_id = uuid.uuid4().hex[:12]
+    variants = list(dict.fromkeys(v for s in segments for v in s["variant_ids"]))
+    body = {"shot_list": [{"seq": i + 1, "variant_id": s["variant_ids"][0] if s["variant_ids"] else None,
+                            "required": s["required"], "role": s.get("role"), "audio": "原声",
+                            "duration_range_ms": [s["source_out_ms"] - s["source_in_ms"]] * 2}
+                           for i, s in enumerate(segments)]}
+    brief = ContentBrief(id=brief_id, brief_key=brief_id, version=1, status="READY",
+                         variant_ids=variants, body=body,
+                         body_hash=hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest())
+    db.add(brief)
+    db.flush()
+    approve_brief(db, brief=brief, approved_by="render-test-reviewer")
     p = EditPlan(
-        id=uuid.uuid4().hex[:12], brief_id="brief-x", brief_version=1, version=1,
+        id=uuid.uuid4().hex[:12], brief_id=brief_id, brief_version=1, version=1,
         input_hash=uuid.uuid4().hex[:16], seed=0, segments=segments,
         quality_constraints={
             "bgm": {"asset_id": bgm_asset_id, "beat_ids": [], "ducking": True},
@@ -154,7 +174,7 @@ def _plan(db, *, segments, bgm_asset_id=None, render=None, status="NEEDS_REVIEW"
             "required_sections": [s["section_id"] for s in segments if s.get("required")],
             "missing_sections": [],
         },
-        status=status, source_refs={"template_version_id": "tpl-1", "fact_version_ids": []})
+        status=status, source_refs={"template_version_id": None, "fact_version_ids": []})
     db.add(p)
     db.commit()
     db.refresh(p)
@@ -171,6 +191,7 @@ def _make_plan(db, tmp_path, *, speech1=((200, 1200),), speech2=((300, 1500),),
     _make_video(v2, seconds=3.0, has_audio=True)
     a1 = _asset(db, v1, duration_s=3.0)
     a2 = _asset(db, v2, duration_s=3.0)
+    _confirm(db, a1, a2)
     s1 = _shot(db, a1, transcripts=[{"text": "这条项链是925银的",
                                      "start_ms": a, "end_ms": b} for a, b in speech1])
     s2 = _shot(db, a2, transcripts=[{"text": "戴上去很显气质",
@@ -249,7 +270,7 @@ def test_beats_come_from_the_actual_bgm_audio(db, tmp_path):
     """
     bgm_wav = tmp_path / "bgm_120bpm.wav"
     clicks_s = _click_wav(bgm_wav, interval_s=0.5, n=10, dur_s=5.4)
-    bgm_asset = _asset(db, bgm_wav, duration_s=5.4, rights="reference")
+    bgm_asset = _asset(db, bgm_wav, duration_s=5.4, rights="licensed")
 
     plan, *_ = _make_plan(db, tmp_path, bgm=bgm_asset.id)
     info = render_plan.resolve_bgm(db, plan.to_document())
@@ -279,7 +300,7 @@ def test_snapping_uses_bgm_beats_not_the_material_rhythm(db, tmp_path):
 
     bgm_wav = tmp_path / "bgm_120bpm.wav"
     _click_wav(bgm_wav, interval_s=0.5, n=10, dur_s=5.4)
-    bgm_asset = _asset(db, bgm_wav, duration_s=5.4, rights="reference")
+    bgm_asset = _asset(db, bgm_wav, duration_s=5.4, rights="licensed")
 
     plan, *_ = _make_plan(db, tmp_path, bgm=bgm_asset.id)
     res = render_plan.render(db, plan, mode="ffmpeg", dry_run=True)["resolved"]
@@ -529,7 +550,7 @@ def test_render_provides_bgm_and_faststart_steps_when_bgm_present(db, tmp_path):
     """有 BGM ⇒ 有 bgm 步（人声避让）与收口的 faststart 步。"""
     bgm_wav = tmp_path / "bgm.wav"
     _click_wav(bgm_wav, interval_s=0.5, n=10, dur_s=5.4)
-    bgm_asset = _asset(db, bgm_wav, duration_s=5.4, rights="reference")
+    bgm_asset = _asset(db, bgm_wav, duration_s=5.4, rights="licensed")
     plan, *_ = _make_plan(db, tmp_path, bgm=bgm_asset.id)
     res = render_plan.render(db, plan, mode="ffmpeg", dry_run=True)["resolved"]
     names = [s["step"] for s in res["ffmpeg_steps"]]
@@ -568,7 +589,7 @@ def test_dry_run_has_no_side_effects(db, tmp_path, monkeypatch):
     """
     bgm_wav = tmp_path / "bgm.wav"
     _click_wav(bgm_wav, interval_s=0.5, n=10, dur_s=5.4)
-    bgm_asset = _asset(db, bgm_wav, duration_s=5.4, rights="reference")
+    bgm_asset = _asset(db, bgm_wav, duration_s=5.4, rights="licensed")
     plan, *_ = _make_plan(db, tmp_path, bgm=bgm_asset.id)
 
     draft_root = tmp_path / "draft_root"
@@ -589,7 +610,7 @@ def test_render_ffmpeg_writes_video_out_with_plan_and_command(db, tmp_path):
     """真跑 FFmpeg：成片落盘、``video_outs.plan_id`` 回填、``render_command`` 落库。"""
     bgm_wav = tmp_path / "bgm.wav"
     _click_wav(bgm_wav, interval_s=0.5, n=10, dur_s=5.4)
-    bgm_asset = _asset(db, bgm_wav, duration_s=5.4, rights="reference")
+    bgm_asset = _asset(db, bgm_wav, duration_s=5.4, rights="licensed")
     plan, *_ = _make_plan(db, tmp_path, bgm=bgm_asset.id)
 
     out_dir = tmp_path / "outs"
@@ -620,6 +641,20 @@ def test_render_draft_uses_temp_root_and_records_draft_path(db, tmp_path, monkey
     vo = db.get(VideoOut, r["video_out_id"])
     assert vo is not None and vo.plan_id == plan.id
     assert vo.draft_path == str(draft_dir)
+
+
+def test_draft_preserves_muted_and_original_segment_audio(db, tmp_path, monkeypatch):
+    """A muted source with real audio must also be silent in the saved draft."""
+    import json
+
+    monkeypatch.setattr(config, "JIANYING_DRAFT_ROOT", str(tmp_path / "draft_root"))
+    plan, *_ = _make_plan(db, tmp_path, audio2="mute")
+    result = render_plan.render(db, plan, mode="draft", beat_sync=False)
+    assert result["ok"] is True, result.get("draft")
+    content = json.loads((Path(result["draft"]["draft_dir"]) / "draft_content.json")
+                         .read_text(encoding="utf-8"))
+    track = next(t for t in content["tracks"] if t["type"] == "video")
+    assert [s["volume"] for s in track["segments"]] == [1.0, 0.0]
 
 
 def test_source_range_beyond_asset_is_refused_consistently(db, tmp_path):
@@ -745,18 +780,26 @@ def test_api_render_rejects_unknown_mode(db, tmp_path, client):
 # 的 62 条用例覆盖；这里只证"渲染完之后，成片真的被送进了那道门，且结论真的落库"。
 # 所以每条断言都取 **两个独立来源**：``render()`` 的返回体 + 库里那一行。
 
-def _confirm(db, *assets, variant_id="v-1"):
+def _confirm(db, *assets, variant_id=None):
     """把夹具素材造成**生产就绪**：``rights_scope`` 合规 + 身份 ``CONFIRMED``。
 
-    T24 检的是**机械**层，但 ``gate_file(db=...)`` 会连带跑业务层
-    （身份/权利/就绪）。夹具素材默认没有 ``AssetProduct`` 绑定 ⇒ 会被判
-    ``ASSET_IDENTITY_UNCONFIRMED``。这里补上"人工确认"这一步，让机械层的结论
-    不被夹具缺口污染（业务层判据由 ``test_quality_gate.py`` 负责）。
+    使用真实规格与人工绑定服务；重复确认同一组素材不会新增另一份身份。
+    BGM-only 素材不调用本辅助函数。
     """
+    from app.services import asset_index, product_catalog
+
+    if variant_id is None:
+        existing = db.query(AssetProduct).filter_by(asset_id=assets[0].id,
+                                                     identity_status="CONFIRMED").first()
+        if existing is not None:
+            variant_id = existing.variant_id
+        else:
+            product, _ = product_catalog.create_product(db, name="Render plan test product")
+            variant = product_catalog.create_variant(db, product=product, variant_key="fixture")
+            variant_id = variant.id
     for a in assets:
-        db.add(AssetProduct(id=uuid.uuid4().hex[:12], asset_id=a.id,
-                            variant_id=variant_id, identity_status="CONFIRMED",
-                            confirmed_by="p6d-wiring-test"))
+        asset_index.confirm_binding(db, asset=a, variant_id=variant_id,
+                                    confirmed_by="p6d-wiring-test")
     db.commit()
 
 
@@ -813,7 +856,7 @@ def test_t24_planned_duration_uses_the_after_beat_snap_timeline(db, tmp_path):
     """
     bgm_wav = tmp_path / "bgm_120bpm.wav"
     _click_wav(bgm_wav, interval_s=0.5, n=10, dur_s=5.4)
-    bgm_asset = _asset(db, bgm_wav, duration_s=5.4, rights="reference")
+    bgm_asset = _asset(db, bgm_wav, duration_s=5.4, rights="licensed")
 
     plan, assets, _shots, _vids = _make_plan(db, tmp_path, bgm=bgm_asset.id)
     _confirm(db, *assets)

@@ -105,6 +105,9 @@ def assert_fresh_render(vo: VideoOut) -> str:
         raise PublicationError(
             STALE_RENDER,
             "该成片没有质检报告里的文件 hash，无从证明要发布的就是被审核的那一版")
+    review = qg.ReviewReport.from_stored(vo.review_report)
+    if review is None or review.file_hash != bound:
+        raise PublicationError(STALE_RENDER, "人工复核未绑定本次质检文件，请重新复核")
     if not vo.file_path:
         raise PublicationError(FILE_MISSING, "成片没有文件路径，无从计算发布绑定 hash")
     current = qg.file_hash_of(vo.file_path)

@@ -1,0 +1,26 @@
+name: Publish verified release
+
+on:
+  create:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-v0.1.1
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.event.ref_type == 'branch' && github.event.ref == 'release/v0.1.1'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the verified source commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/contents/docs/releases/v0.1.1.md?ref=$GITHUB_SHA" --jq .content \
+            | base64 --decode > "$RUNNER_TEMP/release-notes.md"
+          gh release create v0.1.1 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "v0.1.1 生产链路与审核修复" --notes-file "$RUNNER_TEMP/release-notes.md"

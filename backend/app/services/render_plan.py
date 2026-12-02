@@ -42,9 +42,9 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .. import config
-from ..models import Asset, AssetShot, EditPlan, VideoOut
+from ..models import Asset, AssetShot, ContentBrief, EditPlan, TemplateVersion, VideoOut
 from . import beat as beat_svc
-from . import draft_builder, plan_freshness, quality_gate, subtitle
+from . import asset_index, draft_builder, edit_plan, plan_freshness, planning, quality_gate, subtitle
 
 #: 卡点容差：距边界多少毫秒内的节拍才值得为它裁剪。
 DEFAULT_BEAT_TOLERANCE_MS = 300
@@ -153,6 +153,62 @@ def plan_hash(doc: dict) -> str:
 
 
 # ------------------------------------------------------------------ 段落解析
+def _production_gate(db, plan: EditPlan, doc: dict) -> dict:
+    """Recheck current inputs, including plans created before input freezing existed."""
+    brief = db.get(ContentBrief, plan.brief_id)
+    input_failures = []
+    if brief is None:
+        input_failures.append({"code": "BRIEF_NOT_FOUND", "message": "计划对应的任务书不存在"})
+    elif brief.status != "APPROVED":
+        input_failures.append({"code": "BRIEF_NOT_APPROVED", "message": "计划对应的任务书尚未批准或已被取代"})
+    elif brief.version != plan.brief_version:
+        input_failures.append({"code": "BRIEF_VERSION_MISMATCH", "message": "计划引用的任务书版本不一致"})
+    if brief is not None:
+        template_id = brief.template_version_id
+        if doc.get("template_version_id") != template_id:
+            input_failures.append({"code": "TEMPLATE_VERSION_MISMATCH", "message": "计划模板与已批准任务书所选模板不一致"})
+        if template_id is not None:
+            template = db.get(TemplateVersion, template_id)
+            if template is None or template.status not in ("ACTIVE", "TRIAL"):
+                input_failures.append({"code": "TEMPLATE_NOT_USABLE", "message": "任务书所选模板不存在或未处于启用/试用状态"})
+    bgm_id = (doc.get("bgm") or {}).get("asset_id")
+    if bgm_id is not None:
+        bgm = db.get(Asset, bgm_id)
+        if bgm is None:
+            input_failures.append({"code": "BGM_NOT_FOUND", "message": "所选 BGM 素材不存在"})
+        elif bgm.rights_scope not in asset_index.ALLOWED_PRODUCTION_RIGHTS:
+            input_failures.append({"code": "BGM_RIGHTS_UNCONFIRMED", "message": "BGM 必须为实拍或已授权素材，不能使用参考或用途未确认素材"})
+        elif not bgm.file_path or not Path(bgm.file_path).is_file():
+            input_failures.append({"code": "BGM_FILE_MISSING", "message": "BGM 文件不可读"})
+        elif not bgm.has_audio:
+            input_failures.append({"code": "BGM_NO_AUDIO", "message": "BGM 素材没有音轨"})
+    requirements = ({s["section_id"]: s for s in edit_plan.sections_from_brief(brief)}
+                    if brief is not None else {})
+    rows = []
+    for segment in doc.get("segments") or []:
+        asset = db.get(Asset, segment["asset_id"])
+        shot = db.get(AssetShot, segment["shot_id"]) if segment.get("shot_id") else None
+        spec = requirements.get(segment.get("section_id"), {})
+        result = planning.hard_filter(
+            db, shot=shot, asset=asset,
+            required_variant_ids=spec.get("required_variant_ids", segment.get("variant_ids") or []),
+            required_duration_ms=int(segment["source_out_ms"]) - int(segment["source_in_ms"]),
+            requires_speech=bool(spec.get("requires_speech")))
+        failures = result.as_dict()["failures"]
+        if shot is not None:
+            if shot.asset_id != segment["asset_id"]:
+                failures.append({"code": "SHOT_ASSET_MISMATCH", "message": "镜头不属于计划引用的素材",
+                                 "ui_action": "重新排计划，使用同一素材的镜头和文件"})
+            if not (shot.start_ms <= int(segment["source_in_ms"])
+                    < int(segment["source_out_ms"]) <= shot.end_ms):
+                failures.append({"code": "SOURCE_RANGE_EXCEEDS_SHOT", "message": "计划区间超出当前镜头可用区间",
+                                 "ui_action": "重新排计划或修正镜头区间"})
+        rows.append({"section_id": segment.get("section_id"), "asset_id": segment["asset_id"],
+                     "shot_id": segment.get("shot_id"), "failures": failures})
+    return {"ok": not input_failures and all(not row["failures"] for row in rows),
+            "failures": input_failures, "segments": rows}
+
+
 def resolve_segments(db, doc: dict, *, require_files: bool = True) -> list[dict[str, Any]]:
     """把契约 §7 的 ``segments`` 解析成**渲染事实**（两条输出通道的唯一来源）。
 
@@ -620,6 +676,7 @@ def build_draft_input(
             "duration": int(durs_ms[i]) / 1000.0,
             "start_ts": int(seg["source_in_ms"]) / 1000.0,
             "segment": seg.get("section_id"),
+            "audio_mode": seg["audio_mode"],
         })
     draft_subtitles = [
         {"start": int(s["start_ms"]) / 1000.0, "end": int(s["end_ms"]) / 1000.0,
@@ -769,6 +826,13 @@ def render(
     p_hash = plan_hash(doc)
 
     resolved = resolve_segments(db, doc, require_files=not dry_run)
+    production_gate = _production_gate(db, plan, doc)
+    if not production_gate["ok"] and not dry_run:
+        reasons = [failure["message"] for failure in production_gate["failures"]]
+        reasons += [f"{row['section_id']}：{failure['message']}"
+                    for row in production_gate["segments"] for failure in row["failures"]]
+        raise RenderError("PLAN_PRODUCTION_BLOCKED", "；".join(reasons),
+                          "确认任务书已批准、模板可用及素材来源、身份和镜头状态后重新排计划")
     base_durs = [int(s["duration_ms"]) for s in resolved]
 
     bgm_info = resolve_bgm(db, doc)
@@ -828,7 +892,8 @@ def render(
                 {"step": s["step"], "argv": list(s["argv"]), "summary": s["summary"]}
                 for s in steps]
         return {"ok": True, "dry_run": True, "mode": mode, "video_out_id": None,
-                "plan_id": plan.id, "freshness": freshness, "resolved": resolved_doc}
+                "plan_id": plan.id, "freshness": freshness, "production_gate": production_gate,
+                "resolved": resolved_doc}
 
     out_dir = Path(out_dir) if out_dir else (config.DATA_DIR / DEFAULT_OUT_DIRNAME)
     out_dir.mkdir(parents=True, exist_ok=True)

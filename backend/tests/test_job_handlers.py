@@ -113,9 +113,11 @@ def test_registry_pins_the_real_handler():
     正是它该干的事：注册表是**契约面**，多一项/少一项都会改变哪些 payload 会被
     ``SCHEMA_MISMATCH`` 挡在 ``WAITING_INPUT``，属于接线变更，必须有人为它负责。
     """
+    from app.services.discovery.jobs import handle_discovery
     assert build_handlers() == {"breakdown": handle_breakdown,
-                                "analysis": handle_analysis}
-    assert registered_types() == ["analysis", "breakdown"]
+                                "analysis": handle_analysis,
+                                "discovery": handle_discovery}
+    assert registered_types() == ["analysis", "breakdown", "discovery"]
 
 
 def test_breakdown_stage_is_resumable_not_side_effect():

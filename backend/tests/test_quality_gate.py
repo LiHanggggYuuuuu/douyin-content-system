@@ -678,8 +678,11 @@ def test_verdict_is_publishable_only_when_all_three_layers_agree(monkeypatch, db
         approve=True, approved_by="店主张三")
     db_session.commit()
     spec = _fully_planned_spec(asset_ids=(a.id,), fact_version_ids=(v1.id,))
-    review = qg.build_review(checks=_ALL_TRUE, decision="APPROVED", reviewer="张三")
-    verdict = qg.gate_file("x.mp4", spec, db=db_session, review=review)
+    path = tmp_path / "reviewed.mp4"
+    path.write_bytes(b"reviewed-file")
+    review = qg.build_review(checks=_ALL_TRUE, decision="APPROVED", reviewer="张三",
+                             file_hash=qg.file_hash_of(path))
+    verdict = qg.gate_file(path, spec, db=db_session, review=review)
     assert verdict.code is None
     assert verdict.publishable is True
 
@@ -767,8 +770,11 @@ def test_t25_same_review_approving_all_items_becomes_publishable(monkeypatch, db
     没有这一条，"不可发布"就可能是别的原因（业务没判、机械没判）造成的假象。
     """
     spec = _three_layer_ready(db_session, source, monkeypatch)
-    review = qg.build_review(checks=_ALL_TRUE, decision="APPROVED", reviewer="张三")
-    verdict = qg.gate_file("x.mp4", spec, db=db_session, review=review)
+    path = tmp_path / "reviewed.mp4"
+    path.write_bytes(b"reviewed-file")
+    review = qg.build_review(checks=_ALL_TRUE, decision="APPROVED", reviewer="张三",
+                             file_hash=qg.file_hash_of(path))
+    verdict = qg.gate_file(path, spec, db=db_session, review=review)
     assert verdict.publishable is True
     assert qg.publishable_from_stored(verdict.as_dict(), review)["publishable"] is True
 
@@ -793,10 +799,12 @@ def test_publishable_from_stored_uses_the_review_passed_in_not_the_stored_one():
     """⭐ 库里那份是**上一次**复核的结论；拿旧结论覆盖本次决定，等于复核白做。"""
     stored = qg.QualityVerdict(
         code=None,
-        technical=qg.TechnicalReport(items={k: qg.CheckItem(qg.OK) for k in qg.TECHNICAL_CHECKS}),
+        technical=qg.TechnicalReport(items={k: qg.CheckItem(qg.OK) for k in qg.TECHNICAL_CHECKS},
+                                     file_hash="1" * 64),
         business=qg.BusinessReport(items={k: qg.CheckItem(qg.OK) for k in qg.BUSINESS_CHECKS}),
     ).as_dict()
-    approved = qg.build_review(checks=_ALL_TRUE, decision="APPROVED", reviewer="张三")
+    approved = qg.build_review(checks=_ALL_TRUE, decision="APPROVED", reviewer="张三",
+                               file_hash="1" * 64)
     rejected = qg.build_review(checks={qg.REVIEW_COLOR_TRUE: False},
                                decision="NEEDS_FIX", reason="颜色偏",
                                rejections=[qg.ReviewRejection(
@@ -885,8 +893,10 @@ def test_post_quality_rejects_a_bad_safe_area(db_session, client):
     assert "INVALID_FILTER" in resp.json()["detail"]
 
 
-def test_post_review_persists_and_returns_a_verdict(db_session, client):
-    vo = _make_out(db_session, "D:/media/out.mp4")
+def test_post_review_persists_and_returns_a_verdict(db_session, client, tmp_path):
+    path = tmp_path / "out.mp4"
+    path.write_bytes(b"reviewed-file")
+    vo = _make_out(db_session, path)
     resp = client.post(f"/api/v1/renders/{vo.id}/review",
                        json={"checks": _ALL_TRUE, "decision": "APPROVED", "reviewer": "张三"})
     assert resp.status_code == 200

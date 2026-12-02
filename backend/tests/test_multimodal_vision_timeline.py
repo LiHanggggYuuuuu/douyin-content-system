@@ -211,6 +211,8 @@ def test_pick_times_of_a_late_segment_are_late():
 @pytest.fixture
 def fake_frames(monkeypatch, tmp_path):
     """把抽帧与度量换成确定性假件（本组用例不碰真实媒体）。"""
+    from app import config
+    monkeypatch.setattr(config, "QWEN_API_KEY", "injected-model-test-only")
     def _grab(media_path, t_ms, out_path, width=720):
         from pathlib import Path
         Path(out_path).write_bytes(b"fake")
